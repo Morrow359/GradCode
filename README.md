@@ -1,5 +1,10 @@
 # LEANCODE: Understanding Models Better for Code Simplification of Pre-trained Large Language Models
 This is the official repository for "LEANCODE: Understanding Models Better for Code Simplification of Pre-trained Large Language Models" (Accepted to ACL 2025 main conference)
+
+> **本项目是面向课程实验的 fork，主方法为 `GradCode`。**
+> `GradCode` 把 LeanCode 的静态注意力查表替换为 LeaF（NeurIPS 2025）的梯度导向 token 剪枝（实例级、任务导向、无需标签），在小规模 codesearch 对比中平均 MRR 比 LeanCode 高 **+2.16pp**。原 `leancode` 保留为基线；`fc_leancode`（B2+B3 校准/结构约束）**降级为消融**，与 LeanCode 基本持平，不作为主方法。
+> 详见 [IDEA_GradCode.md](./IDEA_GradCode.md)。
+
 ## Requirements
 - [python3](https://www.python.org/downloads/)
 - [PyTorch](https://pytorch.org/get-started/locally/)
@@ -67,7 +72,7 @@ Below is a table listing each parameter along with its description and available
 |--------------------|-------------------------------------------------------|-----------------------------------------------------------------|
 | **task_type**      | Specifies the type of task to perform.                | `codesearch`, `code2nl`                                         |
 | **model_type**     | Determines the model used for the task.               | `codebert`, `codet5`                                            |
-| **prune_strategy** | Defines the pruning strategy to enhance model performance. | `leancode`,`slimcode`, `dietcode`, `leancode_d`, `None`                  |
+| **prune_strategy** | Defines the pruning strategy. `fc_grad` is our **main method**; `fc_leancode` is ablation-only. | `fc_grad`(main), `leancode`, `fc_leancode`(ablation), `slimcode`, `dietcode`, `leancode_d`, `None` |
 | **prune_ratio**    | Specifies the percentage of the model to prune.       | `10`, `20`, `30`, `40`, `50`                                    |
 
 #### Usage Examples
@@ -82,6 +87,27 @@ python utils/gen_cmd.py --task_type codesearch --model_type codebert --prune_str
 ```
 ### Generate the weight_dic of LeanCode
 If you want to generate the weight dictionaries by yourself , add --gen_weight when you train the base model and the gen_weight_dic.py in the `utils` folder will help you generate the weight_dic
+### Our method: GradCode
+
+`GradCode` migrates the **gradient-guided token pruning** module of *Learning to Focus (LeaF)* (Guo et al., NeurIPS 2025, arXiv:2506.07851) into LeanCode's pipeline. Instead of LeanCode's static `(token, category)` attention lookup, it scores each candidate token by the gradient norm of the task margin `s = logit₁ − logit₀` w.r.t. its embedding (per-instance min-max normalized), and drops the lowest-score tokens. It is instance-adaptive, task-oriented, cross-category comparable, and label-free at inference. Structural delimiters are hard-protected. In code it is implemented as `--prune_strategy fc_grad`. See [codesearch/grad_prune.py](./codesearch/grad_prune.py).
+
+Small-scale code search result (CodeBERT, Java, MRR; 12.4k train / 1k valid / 100×100 test, 3 epochs):
+
+| deleted | None | LeanCode | FC-LeanCode (B2+B3, ablation) | **GradCode (main)** |
+|---|---|---|---|---|
+| 10% | 0.5645 | 0.5441 | 0.5528 | **0.5961** |
+| 20% | | 0.5414 | 0.5351 | **0.5517** |
+| 30% | | 0.5398 | 0.5247 | **0.5513** |
+| 40% | | 0.4875 | 0.4952 | **0.5236** |
+| 50% | | 0.4986 | 0.4990 | 0.4971 |
+| avg | | 0.5223 | 0.5213 | **0.5439** |
+
+`fc_leancode` (B2 within-category percentile calibration + B3 structural/statement-head protection) is kept **for ablation only**: it is on par with LeanCode and is *not* our main method. Run the main method at 30% deletion:
+
+```
+python utils/gen_cmd.py --task_type codesearch --model_type codebert --prune_strategy fc_grad --prune_ratio 30
+```
+
 ### Other works
 - the `analyse_attention` folder can help you analyse self_attention , self attention of cls token and encoder-decoder attention with the example of BubbleSort.  
 - the `alalyse_weight.py` in `utils` folder can help you get Statistics of cls attention scores and encoder-decoder attention scores based on the training dataset .

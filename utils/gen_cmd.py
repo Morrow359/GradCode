@@ -11,7 +11,7 @@ def generate_command_codesearch(task_type, model_type, pruning_strategy, pruning
         model_dir = f"./models/{task_type}/{model_type}/base/{pruning_strategy}/{pruning_ratio}"
         ratios={10:0.9,20:0.8,30:0.7,40:0.6,50:0.5}
         ratio=ratios[pruning_ratio]
-        if pruning_strategy=='leancode':
+        if pruning_strategy in ('leancode', 'fc_leancode', 'fc_grad'):
             data_path = f"./data/{task_type}/test/java"
         elif pruning_strategy=='slimcode':
             data_path = f"./data/{task_type}/{pruning_strategy}/{model_type}/{pruning_ratio}/test"
@@ -73,7 +73,7 @@ def main():
 
     parser.add_argument("--task_type", type=str, help="Type of the task",choices=['codesearch', 'code2nl'])
     parser.add_argument("--model_type", type=str, help="Type of the model",choices=['codebert', 'codet5'])
-    parser.add_argument("--prune_strategy", type=str, help="Pruning strategy",choices=['leancode', 'dietcode', 'leancode_d','slimcode','None'])
+    parser.add_argument("--prune_strategy", type=str, help="Pruning strategy; fc_grad is our main method, fc_leancode is ablation-only",choices=['leancode', 'fc_leancode', 'fc_grad', 'dietcode', 'leancode_d','slimcode','None'])
     parser.add_argument("--prune_ratio", type=int, help="Pruning ratio",choices=[10,20,30,40,50])
 
     args = parser.parse_args()

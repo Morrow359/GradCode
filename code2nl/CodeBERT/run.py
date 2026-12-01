@@ -47,6 +47,7 @@ from torch.utils.data.distributed import DistributedSampler
 from transformers import (WEIGHTS_NAME, AdamW, get_linear_schedule_with_warmup,
                           RobertaConfig, RobertaModel, RobertaTokenizer, T5EncoderModel, T5Config)
 from prune_dietcode import delete_with_algorithm_of_dietcode
+from grad_prune import prune_source_batch_codebert
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader, SequentialSampler, TensorDataset,Dataset
 MODEL_CLASSES = {'roberta': (RobertaConfig, RobertaModel, RobertaTokenizer), 'codet5': (T5Config, T5EncoderModel, RobertaTokenizer)}
@@ -148,9 +149,9 @@ def convert_examples_to_features(examples, tokenizer, args,weights_dicts,stage=N
     features = []
     for example_index, example in enumerate(examples):
         # source
-        if args.prune_strategy=='leancode':
+        if args.prune_strategy in ('leancode', 'fc_leancode'):
             source_tokens = tokenizer.tokenize(example.source)
-            source_tokens = delete_token(source_tokens, args.max_source_length - 2, weights_dicts)
+            source_tokens = delete_token(source_tokens, args.max_source_length - 2, weights_dicts, strategy=args.prune_strategy)
         elif args.prune_strategy=='dietcode' or args.prune_strategy=='leancode_d':
             example.source = delete_with_algorithm_of_dietcode(example.source, args.max_source_length,
                                                  args.prune_strategy,'code2nl')
@@ -235,10 +236,10 @@ def convert_examples_to_features_test(examples, tokenizer, args,weights_dicts,st
     features = []
     for example_index, example in enumerate(examples):
         # source
-        if args.prune_strategy=='leancode':
+        if args.prune_strategy in ('leancode', 'fc_leancode'):
             source_tokens = tokenizer.tokenize(example.source)
             max_source_length = int(len(source_tokens) * args.ratio)
-            source_tokens = delete_token(source_tokens, max_source_length, weights_dicts)[:510]
+            source_tokens = delete_token(source_tokens, max_source_length, weights_dicts, strategy=args.prune_strategy)[:510]
         elif args.prune_strategy=='dietcode' or args.prune_strategy=='leancode_d':
             target_len = int(caculate_tokens(example.source) * args.ratio)
             example.source = delete_with_algorithm_of_dietcode(example.source, target_len,
@@ -320,8 +321,8 @@ def main():
                         help="Path to trained model: Should contain the .bin files")
 
     # Other parameters
-    parser.add_argument("--prune_strategy", default="None", type=str,choices=['leancode', 'dietcode', 'leancode_d','None','slimcode'],
-                        help="prune strategy ,  leancode_d means leancode + dietcode's removal")
+    parser.add_argument("--prune_strategy", default="None", type=str,choices=['leancode', 'fc_leancode', 'fc_grad', 'dietcode', 'leancode_d','None','slimcode'],
+                        help="prune strategy; fc_grad is our main method (LeaF-style instance-level gradient pruning); fc_leancode is ablation-only")
     parser.add_argument("--train_filename", default=None, type=str,
                         help="The train filename. Should contain the .jsonl files for this task.")
     parser.add_argument("--dev_filename", default=None, type=str,
@@ -438,7 +439,7 @@ def main():
         # multi-gpu training
         model = torch.nn.DataParallel(model)
 
-    if args.prune_strategy=='leancode':
+    if args.prune_strategy in ('leancode', 'fc_leancode'):
         weight_dicts = load_leancode_weights()
     else:
         weight_dicts = {}
@@ -689,6 +690,9 @@ def main():
                 source_ids, target_ids ,source_mask,example_ids = batch
                 source_ids = source_ids.to(device)
                 source_mask = source_mask.to(device)
+                if args.prune_strategy == 'fc_grad' and args.ratio is not None and args.ratio > 0:
+                    source_ids, source_mask = prune_source_batch_codebert(
+                        model, source_ids, source_mask, args.ratio, tokenizer)
                 with torch.no_grad():
                     preds=model(source_ids=source_ids,source_mask=source_mask)
                     for pred in preds:

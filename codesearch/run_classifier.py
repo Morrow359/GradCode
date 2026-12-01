@@ -46,6 +46,7 @@ from model import CodeT5ForSequenceClassification
 
 from utils import (compute_metrics, convert_examples_to_features, output_modes, processors, output_weights,
                    load_leancode_weights, WeightOutputer, convert_examples_to_features_test)
+from grad_prune import prune_codesearch_batch
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +115,7 @@ def train(args, train_dataset, model, tokenizer, optimizer,weight_dicts,t0):
                       'token_type_ids': batch[2] if args.model_type in ['bert', 'xlnet'] else None,
                       # XLM don't use segment_ids
                       'labels': batch[3]}
-            outputs = model(**inputs,output_attentions=True)
+            outputs = model(**inputs,output_attentions=bool(args.gen_weight))
             loss = outputs[0]  # model outputs are always tuple in pytorch-transformers (see doc)
             if args.gen_weight and idx!=0:
                 segment_ids=batch[2]
@@ -279,7 +280,7 @@ def evaluate(args, model, tokenizer,weight_dicts, t0,checkpoint=None, prefix="",
                           'token_type_ids': batch[2] if args.model_type in ['bert', 'xlnet'] else None,
                           # XLM don't use segment_ids
                           'labels': batch[3]}
-                outputs = model(**inputs,output_attentions=True)
+                outputs = model(**inputs,output_attentions=(args.model_layer < 12))
 
                 tmp_eval_loss, logits = outputs[:2]
 
@@ -384,13 +385,17 @@ def test(args, model, tokenizer,weight_dicts,t0, checkpoint=None, prefix="", mod
         for batch in tqdm(eval_dataloader, desc="Evaluating"):
             model.eval()
             batch = tuple(t.to(args.device) for t in batch)
+            if args.prune_strategy == 'fc_grad' and args.ratio is not None and args.ratio > 0:
+                new_ids, new_mask = prune_codesearch_batch(
+                    model, batch[0], batch[1], batch[2], args.ratio, tokenizer)
+                batch = (new_ids, new_mask) + batch[2:]
             with torch.no_grad():
                 inputs = {'input_ids': batch[0],
                           'attention_mask': batch[1],
                           'token_type_ids': batch[2] if args.model_type in ['bert', 'xlnet'] else None,
                           # XLM don't use segment_ids
                           'labels': batch[3]}
-                outputs = model(**inputs,output_attentions=True)
+                outputs = model(**inputs,output_attentions=(args.model_layer < 12))
 
                 tmp_eval_loss, logits = outputs[:2]
 
@@ -497,14 +502,15 @@ def load_and_cache_examples(args, task, tokenizer, weight_dict,ttype='train'):
         file_name = args.dev_file.split('.')[0]
     elif ttype == 'test':
         file_name = args.test_file.split('.')[0]
-    cached_features_file = os.path.join(args.data_dir, 'cached_{}_{}_{}_{}_{}_{}'.format(
+    cached_features_file = os.path.join(args.data_dir, 'cached_{}_{}_{}_{}_{}_{}_{}'.format(
         ttype,
         file_name,
         str(args.model_type),
         # list(filter(None, args.model_name_or_path.split('/'))).pop(),
         str(args.max_seq_length),
         str(task),
-        str(args.prune_strategy)))
+        str(args.prune_strategy),
+        str(args.ratio)))
 
 
     # if os.path.exists(cached_features_file):
@@ -582,8 +588,8 @@ def main():
     parser.add_argument("--output_dir", default=None, type=str,required=True,
                         help="The output directory where the model predictions and checkpoints will be written.")
 
-    parser.add_argument("--prune_strategy", default="None", type=str,choices=['leancode', 'dietcode', 'leancode_d','None','slimcode'], required=True,
-                        help="prune strategy ,  leancode_d means leancode + dietcode's removal")
+    parser.add_argument("--prune_strategy", default="None", type=str,choices=['leancode', 'fc_leancode', 'fc_grad', 'dietcode', 'leancode_d','None','slimcode'], required=True,
+                        help="prune strategy; fc_grad is our main method (LeaF-style instance-level gradient pruning); fc_leancode is ablation-only (calibrated+structure-aware variant); leancode_d means leancode + dietcode's removal")
 
     ## Other parameters
     parser.add_argument("--config_name", default="", type=str,
@@ -790,7 +796,7 @@ def main():
                                                           find_unused_parameters=True)
 
     logger.info("Training/evaluation parameters %s", args)
-    if args.prune_strategy=='leancode':
+    if args.prune_strategy in ('leancode', 'fc_leancode'):
         weight_dicts = load_leancode_weights(args.model_type)
     else:
         weight_dicts = {}

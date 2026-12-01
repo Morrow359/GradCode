@@ -17,6 +17,7 @@
 
 from __future__ import absolute_import, division, print_function
 
+import bisect
 import copy
 import heapq
 import pickle
@@ -161,7 +162,55 @@ class WeightOutputer():
         self.outputFileDir = fileDir
 
 
-def delete_token(source_tokens, max_source_len, weight_dict):
+# ---------------------------------------------------------------------------
+# FC-LeanCode: B2 cross-category calibration + B3 structural constraints.
+#
+# B2: LeanCode pushes the raw category-local average attention of tokens drawn
+# from 22 different statement categories into a single global min-heap. Those
+# scales are not comparable (e.g. the median of 'method' is ~40x that of
+# 'case'), so the lowest-score tokens are almost always taken from a few
+# low-scale categories regardless of the actual snippet. We instead score every
+# token by its *within-category percentile*, which is scale-free and therefore
+# comparable across categories.
+#
+# B3: never drop structural anchors ('{', '}', '(', ')', ...), the <s>/</s>
+# markers, or the head token of a statement (the keyword that carries the
+# statement's semantics, e.g. 'if', 'return', 'public').
+# ---------------------------------------------------------------------------
+FC_UNSEEN_PERCENTILE = float(os.environ.get('FC_UNSEEN_PCT', '0.3'))
+FC_STRUCT_CHARS = frozenset('{}()[];,')
+_FC_SPECIAL_TOKENS = frozenset(['<s>', '</s>'])
+_FC_CALIB_CACHE = {}
+
+
+def _fc_is_protected(token):
+    # BPE merges punctuation (e.g. '){', 'Ġ}'), so protect any token whose
+    # characters are all structural delimiters, plus the <s>/</s> markers.
+    if token in _FC_SPECIAL_TOKENS:
+        return True
+    core = token.replace('Ġ', '')
+    return bool(core) and all(ch in FC_STRUCT_CHARS for ch in core)
+
+
+def _fc_build_calibration(weight_dict):
+    key = id(weight_dict)
+    calib = _FC_CALIB_CACHE.get(key)
+    if calib is None:
+        calib = {}
+        for category, token_map in weight_dict.items():
+            calib[category] = sorted(token_map.values())
+        _FC_CALIB_CACHE[key] = calib
+    return calib
+
+
+def _fc_percentile(sorted_values, value):
+    # fraction of the category's token values strictly below `value` -> [0, 1]
+    if not sorted_values:
+        return 0.5
+    return bisect.bisect_left(sorted_values, value) / len(sorted_values)
+
+
+def delete_token(source_tokens, max_source_len, weight_dict, strategy='leancode'):
     source_tokens_new = []
     min_heap = []
     i = 0
@@ -171,17 +220,31 @@ def delete_token(source_tokens, max_source_len, weight_dict):
     if last_index < len(source_tokens)-2:
         last = source_tokens[last_index+1:len(source_tokens)-2]
         statements.append(last)
+    calib = _fc_build_calibration(weight_dict) if strategy == 'fc_leancode' else None
     for statement in statements:
         statement_str = ' '.join(statement).replace('Ġ', '')
         catgory = get_category(statement_str)
         weight_dic = weight_dict[catgory]
-        for token in statement:
+        for pos_in_statement, token in enumerate(statement):
             source_tokens_new.append(token)
-            token_weight = weight_dic.get(token, {})
-            if token_weight:
-                weight = token_weight
+            if strategy == 'fc_leancode':
+                if _fc_is_protected(token) or pos_in_statement == 0:
+                    # B3: protected anchor -> largest score, pruned only as last resort
+                    weight = float('inf')
+                else:
+                    token_weight = weight_dic.get(token)
+                    if token_weight is None:
+                        # B2: unseen/long-tail token -> mildly prunable, not pinned
+                        weight = FC_UNSEEN_PERCENTILE
+                    else:
+                        # B2: within-category percentile (scale-free across categories)
+                        weight = _fc_percentile(calib[catgory], token_weight)
             else:
-                weight = 1
+                token_weight = weight_dic.get(token, {})
+                if token_weight:
+                    weight = token_weight
+                else:
+                    weight = 1
             heapq.heappush(min_heap, (weight, i, token))
             i += 1
     assert len(source_tokens_new) == len(min_heap)
@@ -248,11 +311,11 @@ def convert_examples_to_features_test(examples, label_list, ratio,
         tokens_a = tokenizer.tokenize(example.text_a)[:50]
 
         tokens_b = None
-        if prune_strategy == 'leancode':
+        if prune_strategy in ('leancode', 'fc_leancode'):
             tokens_b = tokenizer.tokenize(example.text_b)
             target_len = int(len(tokens_b) * ratio)
             max_len = 512 - 3 - len(tokens_a)
-            tokens_b = delete_token(tokens_b, target_len, weight_dict)[:max_len]
+            tokens_b = delete_token(tokens_b, target_len, weight_dict, strategy=prune_strategy)[:max_len]
         else:
             tokens_b = tokenizer.tokenize(example.text_b)
             max_len = 512 - 3 - len(tokens_a)

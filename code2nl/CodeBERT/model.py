@@ -68,8 +68,12 @@ class Seq2Seq(nn.Module):
             #                     memory_key_padding_mask=(1 - source_mask).bool())
 
             outs = self.decoder(tgt_embeddings,encoder_output,tgt_mask=attn_mask,memory_key_padding_mask=(1-source_mask).bool())
-            out=outs[0]
-            attentions=outs[1]
+            # A custom decoder may return (output, attentions); torch.nn.TransformerDecoder
+            # returns a single Tensor. Support both so this works with the stock decoder.
+            if isinstance(outs, (tuple, list)):
+                out, attentions = outs[0], outs[1]
+            else:
+                out, attentions = outs, None
             hidden_states = torch.tanh(self.dense(out)).permute([1,0,2]).contiguous()
             lm_logits = self.lm_head(hidden_states)
             # Shift so that tokens < n predict n
@@ -103,7 +107,8 @@ class Seq2Seq(nn.Module):
                         tgt_embeddings = self.encoder.embeddings(input_ids).permute([1,0,2]).contiguous()
                     elif hasattr(self.encoder, 'shared'):
                         tgt_embeddings = self.encoder.shared(input_ids).permute([1,0,2]).contiguous()
-                    out = self.decoder(tgt_embeddings,context,tgt_mask=attn_mask,memory_key_padding_mask=(1-context_mask).bool())[0]
+                    dec_out = self.decoder(tgt_embeddings,context,tgt_mask=attn_mask,memory_key_padding_mask=(1-context_mask).bool())
+                    out = dec_out[0] if isinstance(dec_out, (tuple, list)) else dec_out
                     out = torch.tanh(self.dense(out))
                     hidden_states=out.permute([1,0,2]).contiguous()[:,-1,:]
                     out = self.lsm(self.lm_head(hidden_states)).data

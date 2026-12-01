@@ -1,4 +1,5 @@
 import os
+import bisect
 import heapq
 import torch
 import sys
@@ -71,7 +72,44 @@ def get_category(statement):
     else:
         return 'none'
 
-def delete_token(source_tokens, max_source_len, weight_dict):
+# ---------------------------------------------------------------------------
+# FC-LeanCode: B2 cross-category calibration + B3 structural constraints.
+# B2 scores every token by its within-category percentile (scale-free across the
+# 22 statement categories) instead of LeanCode's raw category-local attention
+# mixed in one heap; unseen tokens become mildly prunable instead of pinned.
+# B3 protects structural anchors and each statement's head token.
+# ---------------------------------------------------------------------------
+FC_UNSEEN_PERCENTILE = float(os.environ.get('FC_UNSEEN_PCT', '0.3'))
+FC_STRUCT_CHARS = frozenset('{}()[];,')
+_FC_SPECIAL_TOKENS = frozenset(['<s>', '</s>'])
+_FC_CALIB_CACHE = {}
+
+
+def _fc_is_protected(token):
+    if token in _FC_SPECIAL_TOKENS:
+        return True
+    core = token.replace('Ġ', '')
+    return bool(core) and all(ch in FC_STRUCT_CHARS for ch in core)
+
+
+def _fc_build_calibration(weight_dict):
+    key = id(weight_dict)
+    calib = _FC_CALIB_CACHE.get(key)
+    if calib is None:
+        calib = {}
+        for category, token_map in weight_dict.items():
+            calib[category] = sorted(token_map.values())
+        _FC_CALIB_CACHE[key] = calib
+    return calib
+
+
+def _fc_percentile(sorted_values, value):
+    if not sorted_values:
+        return 0.5
+    return bisect.bisect_left(sorted_values, value) / len(sorted_values)
+
+
+def delete_token(source_tokens, max_source_len, weight_dict, strategy='leancode'):
     if len(source_tokens)<max_source_len:
         return source_tokens
     source_tokens_new = []
@@ -82,17 +120,28 @@ def delete_token(source_tokens, max_source_len, weight_dict):
     if last_index < len(source_tokens):
         last = source_tokens[last_index:]
         statements.append(last)
+    calib = _fc_build_calibration(weight_dict) if strategy == 'fc_leancode' else None
     for statement in statements:
         statement_str = ' '.join(statement).replace('Ġ', '')
         catgory = get_category(statement_str)
         weight_dic = weight_dict[catgory]
-        for token in statement:
+        for pos_in_statement, token in enumerate(statement):
             source_tokens_new.append(token)
-            token_weight = weight_dic.get(token, {})
-            if token_weight:
-                weight = token_weight
+            if strategy == 'fc_leancode':
+                if _fc_is_protected(token) or pos_in_statement == 0:
+                    weight = float('inf')
+                else:
+                    token_weight = weight_dic.get(token)
+                    if token_weight is None:
+                        weight = FC_UNSEEN_PERCENTILE
+                    else:
+                        weight = _fc_percentile(calib[catgory], token_weight)
             else:
-                weight = 1
+                token_weight = weight_dic.get(token, {})
+                if token_weight:
+                    weight = token_weight
+                else:
+                    weight = 1
             heapq.heappush(min_heap, (weight, i, token))
             i += 1
     assert len(source_tokens_new) == len(min_heap)

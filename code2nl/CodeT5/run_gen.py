@@ -38,6 +38,7 @@ from transformers import AdamW, get_linear_schedule_with_warmup
 
 from _utils import output_weights, WeightOutputer
 from models import build_or_load_gen_model
+from grad_prune import prune_source_batch_codet5
 from evaluator import smooth_bleu
 from evaluator.CodeBLEU import calc_code_bleu
 from evaluator.bleu import _bleu
@@ -220,6 +221,13 @@ def test_bleu(args, eval_data, eval_examples, model, tokenizer, split_tag, crite
 
                 top_preds = [pred[0].cpu().numpy() for pred in preds]
             else:
+                if args.prune_strategy == 'fc_grad' and args.ratio is not None and args.ratio > 0:
+                    source_ids, source_mask = prune_source_batch_codet5(
+                        model, source_ids, source_mask, args.ratio, tokenizer,
+                        gen_kwargs=dict(num_beams=args.beam_size,
+                                        early_stopping=args.task == 'summarize',
+                                        max_length=args.max_target_length,
+                                        use_cache=False))
                 preds = model.generate(source_ids,
                                        attention_mask=source_mask,
                                        use_cache=False,
@@ -308,7 +316,7 @@ def main():
         os.makedirs(args.output_dir)
     fa = open(os.path.join(args.output_dir, 'summary.log'), 'a+')
 
-    if args.prune_strategy=='leancode':
+    if args.prune_strategy in ('leancode', 'fc_leancode'):
         weight_dicts = load_leancode_weights()
     else:
         weight_dicts = {}

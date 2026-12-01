@@ -1,3 +1,4 @@
+import bisect
 import heapq
 import json
 import os
@@ -70,7 +71,44 @@ def get_category(statement):
     else:
         return 'none'
 
-def delete_token(source_tokens, max_source_len, weight_dict,logger,example_index):
+# ---------------------------------------------------------------------------
+# FC-LeanCode: B2 cross-category calibration + B3 structural constraints.
+# B2 scores every token by its within-category percentile (scale-free across the
+# 22 statement categories) instead of LeanCode's raw category-local attention
+# mixed in one heap; unseen tokens become mildly prunable instead of pinned.
+# B3 protects structural anchors and each statement's head token.
+# ---------------------------------------------------------------------------
+FC_UNSEEN_PERCENTILE = float(os.environ.get('FC_UNSEEN_PCT', '0.3'))
+FC_STRUCT_CHARS = frozenset('{}()[];,')
+_FC_SPECIAL_TOKENS = frozenset(['<s>', '</s>'])
+_FC_CALIB_CACHE = {}
+
+
+def _fc_is_protected(token):
+    if token in _FC_SPECIAL_TOKENS:
+        return True
+    core = token.replace('Ġ', '')
+    return bool(core) and all(ch in FC_STRUCT_CHARS for ch in core)
+
+
+def _fc_build_calibration(weight_dict):
+    key = id(weight_dict)
+    calib = _FC_CALIB_CACHE.get(key)
+    if calib is None:
+        calib = {}
+        for category, token_map in weight_dict.items():
+            calib[category] = sorted(token_map.values())
+        _FC_CALIB_CACHE[key] = calib
+    return calib
+
+
+def _fc_percentile(sorted_values, value):
+    if not sorted_values:
+        return 0.5
+    return bisect.bisect_left(sorted_values, value) / len(sorted_values)
+
+
+def delete_token(source_tokens, max_source_len, weight_dict,logger,example_index, strategy='leancode'):
     source_tokens_new = []
     min_heap = []
     i = 0
@@ -80,17 +118,28 @@ def delete_token(source_tokens, max_source_len, weight_dict,logger,example_index
     if last_index < len(source_tokens)-2:
         last = source_tokens[last_index+1:len(source_tokens)-2]
         statements.append(last)
+    calib = _fc_build_calibration(weight_dict) if strategy == 'fc_leancode' else None
     for statement in statements:
         statement_str = ' '.join(statement).replace('Ġ', '')
         catgory = get_category(statement_str)
         weight_dic = weight_dict[catgory]
-        for token in statement:
+        for pos_in_statement, token in enumerate(statement):
             source_tokens_new.append(token)
-            token_weight = weight_dic.get(token, {})
-            if token_weight:
-                weight = token_weight
+            if strategy == 'fc_leancode':
+                if _fc_is_protected(token) or pos_in_statement == 0:
+                    weight = float('inf')
+                else:
+                    token_weight = weight_dic.get(token)
+                    if token_weight is None:
+                        weight = FC_UNSEEN_PERCENTILE
+                    else:
+                        weight = _fc_percentile(calib[catgory], token_weight)
             else:
-                weight = 1
+                token_weight = weight_dic.get(token, {})
+                if token_weight:
+                    weight = token_weight
+                else:
+                    weight = 1
             heapq.heappush(min_heap, (weight, i, token))
             i += 1
     assert len(source_tokens_new) == len(min_heap)
@@ -242,10 +291,10 @@ def convert_examples_to_features_test(item):
 
     source_str = source_str.replace('</s>', '<unk>')
     # source_tokens = tokenizer.tokenize(source_str)
-    if args.prune_strategy=='leancode':
+    if args.prune_strategy in ('leancode', 'fc_leancode'):
         source_tokens = tokenizer.tokenize(source_str)
         max_source_length=int(len(source_tokens)*args.ratio)
-        source_tokens = delete_token(source_tokens, max_source_length, weights_dicts, logger, example_index)[:510]
+        source_tokens = delete_token(source_tokens, max_source_length, weights_dicts, logger, example_index, strategy=args.prune_strategy)[:510]
         source_tokens = [tokenizer.cls_token] + source_tokens + [tokenizer.sep_token]
         source_ids = tokenizer.convert_tokens_to_ids(source_tokens)
     elif args.prune_strategy=='dietcode' or args.prune_strategy=='leancode_d':
