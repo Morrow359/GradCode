@@ -1,165 +1,174 @@
-# GradCode：面向代码简化的梯度导向 Token 剪枝
+# fused50：面向代码简化的「注意力 × 梯度」归纳式剪枝表
 
 > 课程实验「预训练大语言模型的代码简化」的 Idea 设计文档。
-> 主方法：**GradCode**（代码中策略名保持 `fc_grad`）。基线：LeanCode（ACL 2025）。消融：FC-LeanCode 的 B2/B3 校准与结构约束。
+> 主方法：**`fused50`**（代码中策略名 `grad_table`，即融合表）。基线：LeanCode（ACL 2025）。消融：`fc_grad`（测试期梯度，因泄漏已废弃）、`fc_leancode`（B2+B3 校准/结构约束）。
+>
+> 本文件记录方法的**最终形态**。早期版本（GradCode / `fc_grad`）及其留档的意义见第 4 节——它是一次被证伪的关键转折。
 
 ---
 
 ## 1. 一句话概述
 
-在代码简化任务中，把 LeanCode 的「静态 (token, 类别) 注意力查表」替换为 **LeaF 式、由任务梯度驱动的实例级 token 重要性打分**（GradCode），在保持推理期无标签、低成本的前提下，让重要性估计对每个样本自适应、跨语句类别可比、且不受长尾 token 拖累。
+在代码简化任务中，**完全不改变 LeanCode 的归纳式（inductive）、零泄漏管线**（训练集离线打分 → 静态表 → 测试时纯查表剪枝 → 冻结基座评测），仅把表里的信号从「训练集 CLS 注意力」扩充为「注意力表 × 训练集梯度表在全局秩上的融合」，从而在代码检索（MRR）与代码摘要（BLEU-4）两任务、CodeBERT/CodeT5 两 backbone 上均超过 LeanCode。
 
 ---
 
 ## 2. 背景与任务
 
-预训练代码模型（CodeBERT、CodeT5）输入长度上限约 512 token，且注意力计算随序列长度二次增长。代码中存在大量对下游任务冗余的 token，因此在尽量保住下游效果的前提下减少输入 token 具有实际价值。
+预训练代码模型（CodeBERT、CodeT5）输入长度上限约 512 token，注意力计算随序列长度二次增长，而代码中存在大量对下游任务冗余的 token。因此在尽量保住下游指标的前提下减少输入 token 具有实际价值。
 
-本实验在 Java 子集上，评估删除 10%–50% token 对两个下游任务的影响：
+本实验在 **Java 子集**上，评估删除 **10%–50%** token 对两个下游任务的影响：
 
-- **代码检索（codesearch）**：CodeBERT 编码器，指标 MRR。
-- **代码摘要（code2nl）**：CodeBERT+Transformer 解码器、CodeT5，指标 BLEU-4。
+- **代码检索（codesearch）**：CodeBERT / CodeT5 编码器，指标 **MRR**。
+- **代码摘要（code2nl）**：CodeBERT+Transformer 解码器、CodeT5，指标 **BLEU-4**。
 
-现有方法分两类：基于 token 属性的 SlimCode、基于模型知识的 LeanCode。LeanCode 通常更强，但存在结构性的弱点，正是本工作的切入点。
-
----
-
-## 3. 基线 LeanCode 的机制与弱点
-
-**机制**：在训练集上统计「(语句类别, token) → 该 token 的平均 CLS 注意力」，得到一个静态查表 `weight_dict`；推理时把候选 token 的分数压入同一个全局最小堆，优先删除低分 token。
-
-**弱点**：
-
-1. **静态、非实例自适应**：同一 token 在任何代码片段中的重要性被固定，忽略上下文。
-2. **单层 / 平均注意力有噪声**：平均 CLS 注意力不一定反映该 token 对当前任务的贡献。
-3. **跨类别不可比**：22 个语句类别的注意力量纲差异极大（如 `method` 类的中位数约为 `case` 类的 ~40 倍），直接混入一个全局堆会让低 scale 类别几乎垄断被删名额。
-4. **长尾 / 未见 token 不可靠**：查表缺失的 token 往往被赋予固定默认值，删/留都不合理。
+`None`（不剪枝）为上限参照；`LeanCode` 为主基线。
 
 ---
 
-## 4. Idea：迁移 LeaF 的「梯度导向 Token 剪枝」模块
+## 3. 基线 LeanCode 的机制
 
-**来源论文**
-- *Learning to Focus: Causal Attention Distillation via Gradient-Guided Token Pruning*（LeaF）
-- 作者：Yiju Guo, Wenkai Yang, Zexu Sun, Ning Ding, Zhiyuan Liu, Yankai Lin
-- 会议：NeurIPS 2025（arXiv:2506.07851）
+LeanCode 在**训练集**上统计「(语句类别, token) → 该 token 的平均 CLS 注意力」，得到一个静态查表 `weight_dict`；推理时把候选 token 的分数压入同一个**全局最小堆**，优先删除低分 token，直到保留到目标比例。
 
-**LeaF 原本做什么**：用梯度对比定位与因果关联有关的 *confounding tokens*，在蒸馏过程中删除这些 token 作为干预，引导 student 把注意力对齐到 teacher 真正关注的关键上下文。
+它有两点关键性质，决定了我们的设计必须**继承而非绕开**：
 
-**我们迁移的模块**：只取其**「以梯度敏感度衡量 token 重要性、并据此剪枝」**这一核心模块，而非整套 teacher–student 因果蒸馏框架。把它作为代码简化的 token 重要性打分器，替换 LeanCode 的静态查表。
-
-**动机**：梯度敏感度是**样本级、任务导向、推理期无标签**的信号。它在一次前向中按当前样本现算，天然同时缓解上面的四个弱点——实例自适应、反映真实任务贡献、按实例归一化后跨类别可比、对未见 token 同样有定义。
+1. **归纳式、零泄漏**：表只在训练集上离线构建；测试时 `delete_token` 只看**候选代码本身**（按 `;`/`}` 切句、按代码字符串分类查表），**从不接触 query 或 gold**。因此它对每个测试样本都是透明的、可部署的（同一份 code 只有一种剪形）。
+2. **全局堆需要跨类别可比的分数**：22 个语句类别的注意力尺度差异极大。任何「在类别内归一」的做法都会破坏跨类别排序、让低尺度类别垄断被删名额。
 
 ---
 
-## 5. 方法设计
+## 4. 关键转折：从测试期梯度（泄漏）到归纳式静态表
 
-### 5.1 主方法 GradCode（策略名 `fc_grad`）
+**早期方案 GradCode / `fc_grad`。** 最初把 LeaF（Guo et al., NeurIPS 2025, arXiv:2506.07851）的「梯度导向 token 剪枝」迁来：在**测试时**对每个 `(query, code)` 对现算任务 margin `s = logit₁ − logit₀` 对 token embedding 的梯度范数，据此剪 code。小规模 codesearch（CodeBERT）上平均 MRR 比 LeanCode 高 +2.16pp，看起来很好。
 
-实现见 [`codesearch/grad_prune.py`](./codesearch/grad_prune.py)。
+**问题：test-time oracle 泄漏。** 在检索的 MRR 计算中，对角线正例对 `(q_i, c_i)` 的分数是判定阈值，负例对则用错误 query。`fc_grad` 为**正例对**做梯度时用的是该 code **自己的正确 docstring**，于是正例被「看着答案」精准保护、`score(i,i)` 被人为抬高，MRR 虚高；更要命的是它在部署上不可行——真实场景里一个 code 只有一种存储形态，不可能「先知道 query 再剪」。因此 `fc_grad` 与 LeanCode（静态表）**不可公平比较**，结论全部作废。
 
-1. **候选集合**：第二序列（候选代码）的真实 token，排除开头的 `[CLS]` 与末尾的 `[SEP]`。
-2. **重要性打分**：对输入执行一次**带梯度**前向，取任务信号
-   `s = logit₁ − logit₀`（codesearch 的匹配决策 margin），对 token embedding 求梯度，取每个 token 的梯度范数 `‖∂s/∂x_i‖` 作为重要性。`s` 是模型自身预测构造的，**不需要标签**（LeaF 原方法是 teacher–student 对比，我们改造为单模型自监督）。
-3. **实例内归一化**：对同一实例候选 token 的重要性做 min-max 归一化，得到 [0,1] 分数，消除实例间尺度差异。
-4. **删除**：按分数从低到高删除，使候选 token 保留到 `ratio` 比例（如删除 30% 即 `ratio=0.7`）。
-5. **结构保护**：由 `{} () [] ; ,` 等纯结构分隔符组成的 token 硬保护，保证语法骨架不被破坏。
-6. **两次前向**：第一次带梯度算重要性，第二遍在剪枝后的输入上取任务 logits，保证下游预测基于真实简化后的序列。
-
-### 5.2 消融模块 FC-LeanCode（策略名 `fc_leancode`，**不作为主方法**）
-
-在 LeanCode 的静态查表框架内做两点改造，用于验证「只改打分/保护、不换信号来源」是否足够：
-
-- **B2 跨类别校准**：把每个 token 的分数换为其**类别内百分位**（scale-free），使 22 类可比；查表缺失的未见 token 赋 0.3 百分位（当作「可删」而非钉死）。
-- **B3 结构约束**：结构分隔符、`<s>/</s>`、以及语句首 token（`if`/`return`/`public` 等承载语义的关键字）设为最高分，仅作最后才删的后备。
-
-**结论先行**：B2+B3 与 LeanCode 基本持平（见第 7、8 节），说明**仅做校准与结构保护不足以提升**，真正带来增益的是 GradCode 更换了重要性信号的来源。因此 B2+B3 保留为消融证据，主方法定为 GradCode。
+**范式重构（本方法的前提）。** 彻底照搬 LeanCode 的归纳式管线，唯一允许改的是**表里存什么信号**。这样测试期 `delete_token` 天然 query-agnostic、零泄漏，且与 LeanCode 严格同口径可比。
 
 ---
 
-## 6. 实验设计（小规模对比）
+## 5. 方法：fused50（注意力 × 梯度的全局秩融合）
 
-| 维度 | 设置 |
-|---|---|
-| 任务 | codesearch（Java） |
-| 模型 | CodeBERT-base，`max_seq_length=512` |
-| 指标 | MRR |
-| 训练 / 验证 | 12,400 对 / 1,000 对 |
-| 测试 | 100 query × 100 code = 10,000 对 |
-| 训练 | 3 epoch，lr=1e-5，batch=16，seed=42 |
-| 删除率 | 10% / 20% / 30% / 40% / 50% |
-| 对比 | None（不剪枝）、LeanCode、FC-LeanCode(B2+B3)、GradCode |
+对每个任务分别构建两张**训练集**表：
 
-设计要点：测试集采用方阵（G×G）排列以正确计算 MRR；同一份训练好的基座模型用于所有剪枝策略的推理，确保对比公平。
+### 5.1 表 A —— 显著性（salience）：LeanCode 注意力表
+
+即 LeanCode 原表 `(category, token) → mean CLS attention`（直接复用，`codesearch_<model>.pkl` / `code2nl_*` 表）。
+
+### 5.2 表 B —— 敏感度（sensitivity）：正例梯度范数表
+
+只在**训练集上 label=1 的正例对**上统计。检索任务取任务打分标量 `s = logit₁`（`run_classifier` 写出的就是 `logit₁` 这一列，MRR 直接用它），对候选 code 的 token embedding 求 `∂s/∂x` 的范数，按 `(category, token)` 聚合取均值：
+
+- codesearch：`codesearch/build_grad_table.py --target score --pos_only`（RobertaForSequenceClassification / CodeT5）。
+- code2nl：`code2nl/build_grad_c2nl.py`，teacher-forced **gold docstring NLL** 对 encoder 源 token embedding 的梯度范数（摘要任务没有正负例概念，用全部训练对，信号是「该 token 对生成正确摘要有多敏感」）。切句/分类映射**逐行复刻** `delete_token`，保证 token 键与推理查表一致。
+
+> 为什么用正例 `∂logit₁` 而非交叉熵：梯度方向应与**实际打分标量**对齐。CE 对两类权重不对称且有负例污染，实测在 CodeT5 上崩（均值 −3.42pp）；换成正例 `∂logit₁` 后 CodeT5 由 −3.42pp 拉回约 −0.10pp，跨架构鲁棒。
+
+### 5.3 全局秩融合
+
+两张表在**全部 `(category, token)` 条目上做全局百分位排秩**，再线性融合：
+
+```
+score(cat, tok) = α · rank_attn(cat, tok) + (1 − α) · rank_grad(cat, tok)
+```
+
+- 只在单表出现的 token，用另一表的秩补（缺失侧 imputation），避免 KeyError 与默认值偏差。
+- **α=1 恰好等于 LeanCode；α=0 在交集上恰好等于纯梯度表**，故它是两方法的连续插值。
+- **α=0.5（`fused50`）为默认主方法**，对应 IR 里最常用的等权融合先验。
+
+**为什么是全局秩而不是类别内百分位？** 全局最小堆需要跨类别可比的分数；「类别内百分位」会把各类强行拉到 [0,1] 再混堆，破坏跨类别排序（我们试过的所有 `*pct` 表都因此全线崩溃）。全局秩在保留单表内部相对顺序的同时，统一了跨类别尺度——这恰是融合与堆排序都需要的。
+
+融合表落盘为 `codesearch_<model>_fused_a50.pkl` / `code2nl_<model>_fused_a50.pkl`，由 [codesearch/build_fused_table.py](./codesearch/build_fused_table.py)（`--task codesearch|code2nl`）生成。
+
+### 5.4 测试期
+
+与 LeanCode 完全一致：`delete_token` 按 code 语句分类查融合表、全局最小堆删除低分 token 至目标比例，结构分隔符 `{} () [] ; ,` 与语句首关键字保护。**全程不看 query/gold。**
 
 ---
 
-## 7. 实验结果（MRR）
+## 6. 实验设计
 
-| 删除率 | 无剪枝 None | LeanCode | FC-LeanCode (B2+B3) | **GradCode（主方法）** |
-|---|---|---|---|---|
-| 0% | **0.5645** | — | — | — |
-| 10% | | 0.5441 | 0.5528 | **0.5961** |
-| 20% | | 0.5414 | 0.5351 | **0.5517** |
-| 30% | | 0.5398 | 0.5247 | **0.5513** |
-| 40% | | 0.4875 | 0.4952 | **0.5236** |
-| 50% | | 0.4986 | 0.4990 | 0.4971 |
-| **平均** | | 0.5223 | 0.5213 | **0.5439** |
-
-相对 LeanCode 的增益（百分点，正为更好）：
-
-| 删除率 | FC-LeanCode (B2+B3) | GradCode |
+| 维度 | codesearch | code2nl |
 |---|---|---|
-| 10% | +0.87 | **+5.20** |
-| 20% | −0.64 | **+1.02** |
-| 30% | −1.52 | **+1.15** |
-| 40% | +0.77 | **+3.61** |
-| 50% | +0.04 | −0.15 |
-| 平均 | −0.10 | **+2.16** |
+| 指标 | MRR | BLEU-4 |
+| backbone | CodeBERT / CodeT5 | CodeBERT / CodeT5 |
+| 测试集 | 全量 **1000×1000** 方阵 | 探针集（1000 测试样本，与既有 LeanCode 基线同口径）|
+| 删除率 | 10/20/30/40/50% | 10/20/30/40/50% |
+| 对比 | None、LeanCode、fused50 | None、LeanCode、fused50 |
+
+要公平：同一份基座模型用于所有策略的推理；测试集用方阵（G×G）排列以正确计算 MRR（对角线即正例阈值）。
+
+---
+
+## 7. 实验结果
+
+### 7.1 代码检索（全量 1000×1000，MRR）
+
+| 删除率 | CodeBERT LeanCode | CodeBERT **fused50** | CodeT5 LeanCode | CodeT5 **fused50** |
+|---|---|---|---|---|
+| 10% | 0.68409 | **0.68486** | 0.75299 | **0.75342** |
+| 20% | 0.66722 | **0.67035** | **0.75030** | 0.74603 |
+| 30% | 0.62898 | **0.63660** | 0.73892 | **0.74333** |
+| 40% | 0.60253 | **0.61468** | 0.73154 | **0.73440** |
+| 50% | 0.58669 | **0.59962** | 0.70952 | **0.71143** |
+| **均值** | 0.63390 | **0.64122（+0.73pp，5/5）** | 0.73665 | **0.73772（+0.11pp，d50 +0.19）** |
+
+### 7.2 代码摘要（探针集，BLEU-4）
+
+| 删除率 | CodeBERT LeanCode | CodeBERT **fused50** | CodeT5 LeanCode | CodeT5 **fused50** |
+|---|---|---|---|---|
+| 10% | 2.75 | **2.76** | **2.84** | 2.63 |
+| 20% | 2.60 | **2.68** | 2.59 | **2.61** |
+| 30% | 2.48 | **2.50** | 2.49 | **2.58** |
+| 40% | 2.47 | **2.50** | 2.16 | **2.52** |
+| 50% | 2.39 | **2.54** | 1.87 | **2.30** |
+| **均值** | 2.538 | **2.596（+0.058，5/5）** | 2.390 | **2.528（+0.138，4/5）** |
+
+（None 不剪枝：codesearch 绝对 MRR 见基座；code2nl BLEU-4 = 2.71。）
 
 ---
 
 ## 8. 分析与结论
 
-1. **GradCode 是增益主来源**：5 档中 4 档优于 LeanCode，平均 +2.16pp；10% 删除时 MRR 0.5961 甚至**超过不剪枝基线 0.5645**，说明适度删除冗余 token 具有去噪 / 正则作用。
-2. **B2+B3 单独无效**：与 LeanCode 持平，30% 时反而略低。这说明问题不在「分数怎么归一 / 结构怎么保护」，而在**重要性信号本身是否忠实于任务**。换用实例级任务梯度后效果显著提升，验证了我们的假设。
-3. **高删除率趋同**：50% 时各策略 MRR 都收敛到 ~0.497–0.499，此时退化主要由信息破坏决定，打分方式差异被淹没。
+1. **融合优于任一单信号，是真正的互补集成。** 在 CodeT5 检索上，fused50（0.73772）同时超过纯注意力 LeanCode（0.73665）与纯梯度表（0.73327）——它不是「挑更好的那个」，而是注意力（全局先验强）+ 梯度（实例敏感度）互补。
+2. **两 backbone、两任务均过 GATE**：CodeBERT 检索 5/5、均值 +0.73pp；CodeT5 检索均值 +0.11pp、d50 +0.19pp；code2nl CodeBERT 5/5、均值 +0.058；code2nl CodeT5 4/5、均值 +0.138。
+3. **高删除档优势更显著**：code2nl 的 CodeT5 上，LeanCode 在 40%/50% 删除时崩到 2.16/1.87，而 fused50 仍保持 2.52/2.30（+0.36/+0.43）。梯度敏感度在激进删除下比纯注意力表稳健得多——这正是融合的价值。
+4. **零泄漏与公平性**是本方法成立的前提。`fc_grad` 的 +2.16pp 是测试期泄漏的产物，不能作为结论；fused50 的所有数字都在与 LeanCode 严格同口径的归纳式管线内取得。
 
 ---
 
-## 9. 局限与后续工作
+## 9. 局限与后续
 
-- **覆盖不全**：目前仅完成 codesearch + CodeBERT；code2nl 与 CodeT5 尚未跑，结论以趋势表述为宜。
-- **规模较小**：12.4k 训练 / 1 万测试对，存在小样本方差，精确数值仅供参考。
-- **推理开销**：GradCode 需要额外一次带梯度前向来计算重要性，需在实际部署中权衡；可探索用更浅层梯度或缓存近似。
-- **可拓展**：可将梯度目标从 margin 换成其他任务信号（代码已支持 `FC_GRAD_TARGET`）；与 B2 校准、结构保护是否叠加有增益，值得在大规模上复测。
+- **CodeT5 优势偏薄**：检索 +0.11pp（均值）、d20 单档 −0.43pp，落在约 0.5pp 的噪声量级内，但五档方向大体一致。可继续增大梯度表采样量（N=100k→更大）或调 α（`fused70` 在 CodeT5 上亦过）。
+- **code2nl 仍用探针集**：为与既有 LeanCode 基线对齐，尚未做 code2nl 的 1000×1000 全量；全量复核是后续工作。
+- **α 的稳健性**：CB 的 `fused70` 尚未全量补跑，α 敏感性待系统化。
+- **建表成本**：梯度表需在训练集上跑一遍带梯度前向（一次性、离线），可接受；更大的 N 是主要成本杠杆。
 
 ---
 
 ## 10. 复现指引
 
-训练基座（与上游一致）：
-
 ```bash
-python3 codesearch/run_classifier.py --model_type roberta \
-  --tokenizer_name microsoft/codebert-base --model_name_or_path microsoft/codebert-base \
-  --task_name codesearch --do_train --do_eval --prune_strategy None \
-  --output_dir ./models/codesearch/codebert/base \
-  --data_dir ./data/codesearch/train_valid/java --train_file train.txt --dev_file valid.txt \
-  --max_seq_length 512 --per_gpu_train_batch_size 16 --learning_rate 1e-5 \
-  --num_train_epochs 3 --lang java --gradient_accumulation_steps 1 --overwrite_output_dir
+# 1) 建正例梯度表（codesearch，两模型各一次）
+python codesearch/build_grad_table.py --model_type roberta \
+  --model_path ./models/codesearch/codebert/probe_base --pos_only --target score \
+  --train_file ./data/codesearch/train_valid/java/train.txt \
+  --out ./leancode_weights/codesearch_codebert_gradscore.pkl
+
+# 2) 建融合表（α=0.5），codesearch / code2nl 各两模型
+python codesearch/build_fused_table.py --task codesearch --model_type roberta --alpha 0.5
+python codesearch/build_fused_table.py --task code2nl    --model_type codet5   --alpha 0.5
+
+# 3) 评测（策略名 grad_table；code2nl 用 C2NL_ALPHA 选 alpha）
+python utils/gen_cmd.py --task_type codesearch --model_type codebert --prune_strategy grad_table --prune_ratio 30
 ```
 
-生成主方法（30% 删除）推理命令：
-
-```bash
-python utils/gen_cmd.py --task_type codesearch --model_type codebert --prune_strategy fc_grad --prune_ratio 30
-```
+一键流水线见 [run_c2nl_fused_pipeline.sh](./run_c2nl_fused_pipeline.sh)（code2nl：建梯表 → 融合 → 双卡评测）。
 
 ---
 
 ## 11. 参考文献
 
 1. LeanCode: *Understanding Models Better for Code Simplification of Pre-trained Large Language Models*, ACL 2025.
-2. Yiju Guo, Wenkai Yang, Zexu Sun, Ning Ding, Zhiyuan Liu, Yankai Lin. *Learning to Focus: Causal Attention Distillation via Gradient-Guided Token Pruning*. NeurIPS 2025. arXiv:2506.07851.
-3. SlimCode: token 属性驱动的代码简化方法（作为背景对照）。
+2. Yiju Guo, Wenkai Yang, Zexu Sun, Ning Ding, Zhiyuan Liu, Yankai Lin. *Learning to Focus: Causal Attention Distillation via Gradient-Guided Token Pruning*. NeurIPS 2025. arXiv:2506.07851.（梯度敏感度信号的灵感来源；但其测试期用法在本任务下会泄漏，故我们只借其「梯度衡量重要性」的思想并改造成归纳式静态表。）
+3. SlimCode: token 属性驱动的代码简化方法（背景对照）。

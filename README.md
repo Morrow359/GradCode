@@ -1,8 +1,10 @@
 # LEANCODE: Understanding Models Better for Code Simplification of Pre-trained Large Language Models
 This is the official repository for "LEANCODE: Understanding Models Better for Code Simplification of Pre-trained Large Language Models" (Accepted to ACL 2025 main conference)
 
-> **本项目是面向课程实验的 fork，主方法为 `GradCode`。**
-> `GradCode` 把 LeanCode 的静态注意力查表替换为 LeaF（NeurIPS 2025）的梯度导向 token 剪枝（实例级、任务导向、无需标签），在小规模 codesearch 对比中平均 MRR 比 LeanCode 高 **+2.16pp**。原 `leancode` 保留为基线；`fc_leancode`（B2+B3 校准/结构约束）**降级为消融**，与 LeanCode 基本持平，不作为主方法。
+> **本项目是面向课程实验的 fork，主方法为 `fused50`（代码中策略名 `grad_table`，即融合表）。**
+> 它完全沿用 LeanCode 的**归纳式（inductive）、零泄漏**管线——训练集离线给 token 打分 → 建静态表 → 测试时纯查表剪枝（只读 code、从不接触 query/gold）→ 剪完进冻结基座评测。与 LeanCode 的唯一区别是表的信号：把 LeanCode 的训练集 CLS 注意力表与「训练集正例对 `∂logit₁/∂x` 的梯度范数表」在**全局秩**上按 α=0.5 融合（`α·rank_attn + (1−α)·rank_grad`，缺一侧用另一侧秩补）。α=1 恰等于 LeanCode、α=0 恰等于纯梯度表。
+> 在两任务、两 backbone 上均超 LeanCode：codesearch 全量 1000×1000 的 MRR（CodeBERT 均值 **+0.73pp**、5/5 全胜；CodeT5 均值 **+0.11pp**、d50 +0.19），code2nl 的 BLEU-4（CodeBERT 均值 **+0.058**、5/5；CodeT5 均值 **+0.138**、4/5）。
+> 注：早期 `fc_grad`（测试期对每个样本现算梯度）存在 **test-time oracle 泄漏**（用正例自身的 docstring 剪正例码，人为抬高 MRR），已废弃，仅作消融/教训保留；`fc_leancode`（B2+B3 校准/结构约束）为消融。
 > 详见 [IDEA_GradCode.md](./IDEA_GradCode.md)。
 
 ## Requirements
@@ -72,7 +74,7 @@ Below is a table listing each parameter along with its description and available
 |--------------------|-------------------------------------------------------|-----------------------------------------------------------------|
 | **task_type**      | Specifies the type of task to perform.                | `codesearch`, `code2nl`                                         |
 | **model_type**     | Determines the model used for the task.               | `codebert`, `codet5`                                            |
-| **prune_strategy** | Defines the pruning strategy. `fc_grad` is our **main method**; `fc_leancode` is ablation-only. | `fc_grad`(main), `leancode`, `fc_leancode`(ablation), `slimcode`, `dietcode`, `leancode_d`, `None` |
+| **prune_strategy** | Defines the pruning strategy. `grad_table` (fused50) is our **main method**; `fc_grad`/`fc_leancode` are ablation-only. | `grad_table`(main), `leancode`, `fc_grad`(ablation), `fc_leancode`(ablation), `slimcode`, `dietcode`, `leancode_d`, `None` |
 | **prune_ratio**    | Specifies the percentage of the model to prune.       | `10`, `20`, `30`, `40`, `50`                                    |
 
 #### Usage Examples
@@ -87,25 +89,41 @@ python utils/gen_cmd.py --task_type codesearch --model_type codebert --prune_str
 ```
 ### Generate the weight_dic of LeanCode
 If you want to generate the weight dictionaries by yourself , add --gen_weight when you train the base model and the gen_weight_dic.py in the `utils` folder will help you generate the weight_dic
-### Our method: GradCode
+### Our method: fused attention × gradient table (`fused50`)
 
-`GradCode` migrates the **gradient-guided token pruning** module of *Learning to Focus (LeaF)* (Guo et al., NeurIPS 2025, arXiv:2506.07851) into LeanCode's pipeline. Instead of LeanCode's static `(token, category)` attention lookup, it scores each candidate token by the gradient norm of the task margin `s = logit₁ − logit₀` w.r.t. its embedding (per-instance min-max normalized), and drops the lowest-score tokens. It is instance-adaptive, task-oriented, cross-category comparable, and label-free at inference. Structural delimiters are hard-protected. In code it is implemented as `--prune_strategy fc_grad`. See [codesearch/grad_prune.py](./codesearch/grad_prune.py).
+The final method keeps LeanCode's **inductive, leak-free** pipeline unchanged (train-set offline scoring → static table → test-time pure lookup over `code` only → frozen-base eval) and changes only *what signal the table stores*. `fused50` builds two train-set tables per task:
 
-Small-scale code search result (CodeBERT, Java, MRR; 12.4k train / 1k valid / 100×100 test, 3 epochs):
+1. **Salience** — LeanCode's static `(category, token) → mean CLS attention` table (already provided by LeanCode).
+2. **Sensitivity** — a positive-only gradient table: for each training pair with `label=1`, take `∂logit₁/∂x` w.r.t. the candidate-code token embeddings and store the mean gradient norm per `(category, token)`.
 
-| deleted | None | LeanCode | FC-LeanCode (B2+B3, ablation) | **GradCode (main)** |
+The two tables are fused on a **global rank** (not a within-category percentile, which breaks the cross-category ordering the global min-heap needs): `score = α·rank_attn + (1−α)·rank_grad`, with tokens present in only one table imputed from the other's rank. At `α=1` this reproduces LeanCode; at `α=0` it reproduces the pure gradient table on the overlap. `α=0.5` (`fused50`) is the default. Pruning at test time never touches the query/gold, so there is no test-time oracle leak. In code this is `--prune_strategy grad_table` (tables built by [codesearch/build_fused_table.py](./codesearch/build_fused_table.py), gradient tables by [codesearch/build_grad_table.py](./codesearch/build_grad_table.py) for codesearch and [code2nl/build_grad_c2nl.py](./code2nl/build_grad_c2nl.py) for summarization).
+
+**Code search, full 1000×1000 test (Java, MRR):**
+
+| deleted | CodeBERT LeanCode | CodeBERT fused50 | CodeT5 LeanCode | CodeT5 fused50 |
 |---|---|---|---|---|
-| 10% | 0.5645 | 0.5441 | 0.5528 | **0.5961** |
-| 20% | | 0.5414 | 0.5351 | **0.5517** |
-| 30% | | 0.5398 | 0.5247 | **0.5513** |
-| 40% | | 0.4875 | 0.4952 | **0.5236** |
-| 50% | | 0.4986 | 0.4990 | 0.4971 |
-| avg | | 0.5223 | 0.5213 | **0.5439** |
+| 10% | 0.68409 | **0.68486** | 0.75299 | **0.75342** |
+| 20% | 0.66722 | **0.67035** | **0.75030** | 0.74603 |
+| 30% | 0.62898 | **0.63660** | 0.73892 | **0.74333** |
+| 40% | 0.60253 | **0.61468** | 0.73154 | **0.73440** |
+| 50% | 0.58669 | **0.59962** | 0.70952 | **0.71143** |
+| avg | 0.63390 | **0.64122 (+0.73pp)** | 0.73665 | **0.73772 (+0.11pp)** |
 
-`fc_leancode` (B2 within-category percentile calibration + B3 structural/statement-head protection) is kept **for ablation only**: it is on par with LeanCode and is *not* our main method. Run the main method at 30% deletion:
+**Code summarization, probe test (Java, BLEU-4):**
+
+| deleted | CodeBERT LeanCode | CodeBERT fused50 | CodeT5 LeanCode | CodeT5 fused50 |
+|---|---|---|---|---|
+| 10% | 2.75 | **2.76** | **2.84** | 2.63 |
+| 20% | 2.60 | **2.68** | 2.59 | **2.61** |
+| 30% | 2.48 | **2.50** | 2.49 | **2.58** |
+| 40% | 2.47 | **2.50** | 2.16 | **2.52** |
+| 50% | 2.39 | **2.54** | 1.87 | **2.30** |
+| avg | 2.538 | **2.596 (+0.058)** | 2.390 | **2.528 (+0.138)** |
+
+`fc_grad` (test-time per-sample gradient) is kept **for ablation only**: although it scores well, it re-computes gradients per `(query, code)` pair and is therefore a **test-time oracle leak** in retrieval (the diagonal positive is pruned using its own docstring), so it is not a fair or deployable method. `fc_leancode` (B2 within-category percentile + B3 structural protection) is also ablation-only. Run the main method at 30% deletion:
 
 ```
-python utils/gen_cmd.py --task_type codesearch --model_type codebert --prune_strategy fc_grad --prune_ratio 30
+python utils/gen_cmd.py --task_type codesearch --model_type codebert --prune_strategy grad_table --prune_ratio 30
 ```
 
 ### Other works
