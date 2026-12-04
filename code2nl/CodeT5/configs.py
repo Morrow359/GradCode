@@ -97,8 +97,8 @@ def add_args(parser):
                         help="For distributed training: local_rank")
     parser.add_argument('--seed', type=int, default=1234,
                         help="random seed for initialization")
-    parser.add_argument("--prune_strategy", default="None", type=str,choices=['leancode', 'fc_leancode', 'fc_grad', 'dietcode', 'leancode_d','None','slimcode'],
-                        help="prune strategy; fc_grad is our main method (LeaF-style instance-level gradient pruning); fc_leancode is ablation-only")
+    parser.add_argument("--prune_strategy", default="None", type=str,choices=['leancode', 'fc_leancode', 'fc_grad', 'grad_table', 'dietcode', 'leancode_d','None','slimcode'],
+                        help="prune strategy; grad_table is our static inductive salience x sensitivity fusion table (query-agnostic, zero leak)")
     parser.add_argument("--gen_weight", action='store_true',
                         help="Whether to output encoder decoder attention.")
     parser.add_argument("--ratio",  default=-1, type=float,

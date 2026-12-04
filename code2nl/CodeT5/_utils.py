@@ -239,7 +239,7 @@ def caculate_tokens(code):
     return len(tokens)
 
 def convert_examples_to_features(item):
-    example, example_index, tokenizer, args, stage,weights_dicts = item
+    example, example_index, tokenizer, args, stage, weights_dicts, _logger = item
 
     if args.model_type in ['t5', 'codet5'] and args.add_task_prefix:
         if args.sub_task != 'none':
@@ -291,7 +291,7 @@ def convert_examples_to_features_test(item):
 
     source_str = source_str.replace('</s>', '<unk>')
     # source_tokens = tokenizer.tokenize(source_str)
-    if args.prune_strategy in ('leancode', 'fc_leancode'):
+    if args.prune_strategy in ('leancode', 'fc_leancode', 'grad_table'):
         source_tokens = tokenizer.tokenize(source_str)
         max_source_length=int(len(source_tokens)*args.ratio)
         source_tokens = delete_token(source_tokens, max_source_length, weights_dicts, logger, example_index, strategy=args.prune_strategy)[:510]

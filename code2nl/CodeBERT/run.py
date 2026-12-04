@@ -73,9 +73,21 @@ class Example(object):
 
 
 def load_leancode_weights():
-    with open('./leancode_weights/code2nl_codebert.pkl', 'rb') as handle:
+    with open('./leancode_weights/code2nl_codebert_12.pkl', 'rb') as handle:
         all_weight_dicts = pickle.load(handle)
     return  all_weight_dicts['code2nl_codetbert']
+
+
+def load_fused_c2nl(model_type='codebert', alpha=None):
+    """Load the inductive salience x sensitivity fused table (train-set only)."""
+    import os
+    base = 'codet5' if model_type == 'codet5' else 'codebert'
+    key = 'code2nl_codet5' if base == 'codet5' else 'code2nl_codetbert'
+    a = alpha if alpha is not None else int(os.environ.get('C2NL_ALPHA', '50'))
+    path = './leancode_weights/code2nl_%s_fused_a%d.pkl' % (base, a)
+    with open(path, 'rb') as handle:
+        all_weight_dicts = pickle.load(handle)
+    return all_weight_dicts[key]
 
 
 def read_examples(filename,stragety='None'):
@@ -149,7 +161,7 @@ def convert_examples_to_features(examples, tokenizer, args,weights_dicts,stage=N
     features = []
     for example_index, example in enumerate(examples):
         # source
-        if args.prune_strategy in ('leancode', 'fc_leancode'):
+        if args.prune_strategy in ('leancode', 'fc_leancode', 'grad_table'):
             source_tokens = tokenizer.tokenize(example.source)
             source_tokens = delete_token(source_tokens, args.max_source_length - 2, weights_dicts, strategy=args.prune_strategy)
         elif args.prune_strategy=='dietcode' or args.prune_strategy=='leancode_d':
@@ -236,7 +248,7 @@ def convert_examples_to_features_test(examples, tokenizer, args,weights_dicts,st
     features = []
     for example_index, example in enumerate(examples):
         # source
-        if args.prune_strategy in ('leancode', 'fc_leancode'):
+        if args.prune_strategy in ('leancode', 'fc_leancode', 'grad_table'):
             source_tokens = tokenizer.tokenize(example.source)
             max_source_length = int(len(source_tokens) * args.ratio)
             source_tokens = delete_token(source_tokens, max_source_length, weights_dicts, strategy=args.prune_strategy)[:510]
@@ -321,8 +333,8 @@ def main():
                         help="Path to trained model: Should contain the .bin files")
 
     # Other parameters
-    parser.add_argument("--prune_strategy", default="None", type=str,choices=['leancode', 'fc_leancode', 'fc_grad', 'dietcode', 'leancode_d','None','slimcode'],
-                        help="prune strategy; fc_grad is our main method (LeaF-style instance-level gradient pruning); fc_leancode is ablation-only")
+    parser.add_argument("--prune_strategy", default="None", type=str,choices=['leancode', 'fc_leancode', 'fc_grad', 'grad_table', 'dietcode', 'leancode_d','None','slimcode'],
+                        help="prune strategy; grad_table is our static inductive salience x sensitivity fusion table (query-agnostic, zero leak)")
     parser.add_argument("--train_filename", default=None, type=str,
                         help="The train filename. Should contain the .jsonl files for this task.")
     parser.add_argument("--dev_filename", default=None, type=str,
@@ -441,6 +453,8 @@ def main():
 
     if args.prune_strategy in ('leancode', 'fc_leancode'):
         weight_dicts = load_leancode_weights()
+    elif args.prune_strategy == 'grad_table':
+        weight_dicts = load_fused_c2nl('codebert')
     else:
         weight_dicts = {}
 

@@ -45,8 +45,9 @@ from transformers import (WEIGHTS_NAME, get_linear_schedule_with_warmup, AdamW,
 from model import CodeT5ForSequenceClassification
 
 from utils import (compute_metrics, convert_examples_to_features, output_modes, processors, output_weights,
-                   load_leancode_weights, WeightOutputer, convert_examples_to_features_test)
-from grad_prune import prune_codesearch_batch
+                   load_leancode_weights, load_grad_table, WeightOutputer, convert_examples_to_features_test)
+from grad_prune import (prune_codesearch_batch, build_pool_keep_map,
+                        prune_codesearch_batch_pooled, pool_enabled)
 
 logger = logging.getLogger(__name__)
 
@@ -373,6 +374,15 @@ def test(args, model, tokenizer,weight_dicts,t0, checkpoint=None, prefix="", mod
         eval_sampler = SequentialSampler(eval_dataset) if args.local_rank == -1 else DistributedSampler(eval_dataset)
         eval_dataloader = DataLoader(eval_dataset, sampler=eval_sampler, batch_size=args.eval_batch_size,collate_fn=lambda batch: collate_fn(batch, tokenizer))
 
+        pool_keep = None
+        if (args.prune_strategy == 'fc_grad' and args.ratio is not None and args.ratio > 0
+                and pool_enabled()):
+            model.eval()
+            logger.info("[pool] building one pruning per unique code (query-averaged) ...")
+            pool_keep = build_pool_keep_map(model, tokenizer, eval_dataloader, args.ratio,
+                                            device=args.device)
+            logger.info("[pool] unique codes = %d", len(pool_keep))
+
         # Eval!
         logger.info("***** Running evaluation {} *****".format(prefix))
         logger.info("  Num examples = %d", len(eval_dataset))
@@ -385,7 +395,11 @@ def test(args, model, tokenizer,weight_dicts,t0, checkpoint=None, prefix="", mod
         for batch in tqdm(eval_dataloader, desc="Evaluating"):
             model.eval()
             batch = tuple(t.to(args.device) for t in batch)
-            if args.prune_strategy == 'fc_grad' and args.ratio is not None and args.ratio > 0:
+            if pool_keep is not None:
+                new_ids, new_mask = prune_codesearch_batch_pooled(
+                    model, batch[0], batch[1], batch[2], args.ratio, tokenizer, pool_keep)
+                batch = (new_ids, new_mask) + batch[2:]
+            elif args.prune_strategy == 'fc_grad' and args.ratio is not None and args.ratio > 0:
                 new_ids, new_mask = prune_codesearch_batch(
                     model, batch[0], batch[1], batch[2], args.ratio, tokenizer)
                 batch = (new_ids, new_mask) + batch[2:]
@@ -588,7 +602,7 @@ def main():
     parser.add_argument("--output_dir", default=None, type=str,required=True,
                         help="The output directory where the model predictions and checkpoints will be written.")
 
-    parser.add_argument("--prune_strategy", default="None", type=str,choices=['leancode', 'fc_leancode', 'fc_grad', 'dietcode', 'leancode_d','None','slimcode'], required=True,
+    parser.add_argument("--prune_strategy", default="None", type=str,choices=['leancode', 'fc_leancode', 'fc_grad', 'dietcode', 'leancode_d','None','slimcode','grad_table'], required=True,
                         help="prune strategy; fc_grad is our main method (LeaF-style instance-level gradient pruning); fc_leancode is ablation-only (calibrated+structure-aware variant); leancode_d means leancode + dietcode's removal")
 
     ## Other parameters
@@ -798,6 +812,10 @@ def main():
     logger.info("Training/evaluation parameters %s", args)
     if args.prune_strategy in ('leancode', 'fc_leancode'):
         weight_dicts = load_leancode_weights(args.model_type)
+    elif args.prune_strategy == 'grad_table':
+        percentile = os.environ.get('GRAD_TABLE_PERCENTILE', '0') == '1'
+        variant = os.environ.get('GRAD_TABLE_VARIANT', '')
+        weight_dicts = load_grad_table(args.model_type, percentile=percentile, variant=variant)
     else:
         weight_dicts = {}
     # Training

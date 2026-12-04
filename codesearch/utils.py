@@ -304,20 +304,38 @@ def convert_examples_to_features_test(examples, label_list, ratio,
     """
     label_map = {label: i for i, label in enumerate(label_list)}
     features = []
+    # Retrieve test is query x code (e.g. 1000x1000): the same code/query text repeats many
+    # times. tokenize() and delete_token() are deterministic on their inputs (ratio/weight_dict
+    # are fixed for this call), so memoize by text to avoid ~1000x redundant work. Pure caching:
+    # delete_token does not mutate its input list, so identical inputs yield identical outputs.
+    _tok_cache = {}
+    _prune_cache = {}
+
+    def _tok(s):
+        r = _tok_cache.get(s)
+        if r is None:
+            r = tokenizer.tokenize(s)
+            _tok_cache[s] = r
+        return r
+
     for (ex_index, example) in enumerate(examples):
         if ex_index % 10000 == 0:
             logger.info("Writing example %d of %d" % (ex_index, len(examples)))
 
-        tokens_a = tokenizer.tokenize(example.text_a)[:50]
+        tokens_a = _tok(example.text_a)[:50]
 
         tokens_b = None
-        if prune_strategy in ('leancode', 'fc_leancode'):
-            tokens_b = tokenizer.tokenize(example.text_b)
-            target_len = int(len(tokens_b) * ratio)
+        if prune_strategy in ('leancode', 'fc_leancode', 'grad_table'):
+            raw_b = _tok(example.text_b)
             max_len = 512 - 3 - len(tokens_a)
-            tokens_b = delete_token(tokens_b, target_len, weight_dict, strategy=prune_strategy)[:max_len]
+            pruned = _prune_cache.get(example.text_b)
+            if pruned is None:
+                target_len = int(len(raw_b) * ratio)
+                pruned = delete_token(raw_b, target_len, weight_dict, strategy=prune_strategy)
+                _prune_cache[example.text_b] = pruned
+            tokens_b = pruned[:max_len]
         else:
-            tokens_b = tokenizer.tokenize(example.text_b)
+            tokens_b = _tok(example.text_b)
             max_len = 512 - 3 - len(tokens_a)
             tokens_b = tokens_b[:max_len]
 
@@ -584,6 +602,43 @@ def load_leancode_weights(model_type):
         with open('./leancode_weights/codesearch_codebert.pkl', 'rb') as handle:
             weight_dicts = pickle.load(handle)['codesearch_codetbert']
     return  weight_dicts
+
+
+def load_grad_table(model_type, path=None, percentile=False, variant=''):
+    """Load an inductive train-set gradient table (built by build_grad_table.py).
+
+    Same {category: {token: weight}} shape as load_leancode_weights, so the
+    query-agnostic delete_token path consumes it unchanged.
+    variant: '' -> CE-gradient table; 'score' -> positives-only d(logit1)/dx table;
+    'scorenorm' -> score signal with per-sample norm normalization before pooling;
+    'cmargin' -> same-code pos/neg contrastive margin, signed g*emb attribution.
+    """
+    if variant.startswith('fused'):
+        # fused<alpha%>: static salience(attention) x sensitivity(gradsc) rank fusion.
+        # e.g. variant='fused60' -> ./leancode_weights/codesearch_<base>_fused_a60.pkl
+        suffix = '_fused_a%s' % variant[len('fused'):]
+    elif variant == 'attnalignabs':
+        suffix = '_attnalignabspct' if percentile else '_attnalignabs'
+    elif variant == 'attnalign':
+        suffix = '_attnalignpct' if percentile else '_attnalign'
+    elif variant == 'cmarginmag':
+        suffix = '_gradcmarginmagpct' if percentile else '_gradcmarginmag'
+    elif variant == 'cmargin':
+        suffix = '_gradcmarginpct' if percentile else '_gradcmargin'
+    elif percentile:
+        suffix = '_gradpct'
+    elif variant == 'scorenorm':
+        suffix = '_gradscorenorm'
+    elif variant == 'score':
+        suffix = '_gradscore'
+    else:
+        suffix = '_grad'
+    base = 'codet5' if model_type == 'codet5' else 'codebert'
+    if path is None:
+        path = './leancode_weights/codesearch_%s%s.pkl' % (base, suffix)
+    key = 'codesearch_codet5' if model_type == 'codet5' else 'codesearch_codetbert'
+    with open(path, 'rb') as handle:
+        return pickle.load(handle)[key]
 
 
 

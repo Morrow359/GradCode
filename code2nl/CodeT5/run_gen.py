@@ -43,7 +43,7 @@ from evaluator import smooth_bleu
 from evaluator.CodeBLEU import calc_code_bleu
 from evaluator.bleu import _bleu
 from utils import get_filenames, get_elapse_time, load_and_cache_gen_data, load_leancode_weights, \
-    load_and_cache_gen_data_test
+    load_and_cache_gen_data_test, load_fused_c2nl
 from configs import add_args, set_seed, set_dist
 from transformers import (RobertaConfig, RobertaModel, RobertaTokenizer,
                           BartConfig, BartForConditionalGeneration, BartTokenizer,
@@ -318,6 +318,8 @@ def main():
 
     if args.prune_strategy in ('leancode', 'fc_leancode'):
         weight_dicts = load_leancode_weights()
+    elif args.prune_strategy == 'grad_table':
+        weight_dicts = load_fused_c2nl('codet5')
     else:
         weight_dicts = {}
 

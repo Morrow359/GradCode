@@ -14,9 +14,23 @@ from torch.nn.utils.rnn import pad_sequence
 logger = logging.getLogger(__name__)
 
 def load_leancode_weights():
-    with open('./leancode_weights/code2nl_codet5.pkl', 'rb') as handle:
+    with open('./leancode_weights/code2nl_codet5_source.pkl', 'rb') as handle:
         all_weight_dicts = pickle.load(handle)
     return  all_weight_dicts['code2nl_codet5']
+
+
+def load_fused_c2nl(model_type='codet5', alpha=None):
+    """Load the inductive salience x sensitivity fused table (train-set only).
+
+    File: ./leancode_weights/code2nl_<base>_fused_a<alpha>.pkl, built by
+    codesearch/build_fused_table.py --task code2nl.
+    """
+    base = 'codet5' if model_type == 'codet5' else 'codebert'
+    key = 'code2nl_codet5' if base == 'codet5' else 'code2nl_codetbert'
+    a = alpha if alpha is not None else int(os.environ.get('C2NL_ALPHA', '50'))
+    with open('./leancode_weights/code2nl_%s_fused_a%d.pkl' % (base, a), 'rb') as handle:
+        all_weight_dicts = pickle.load(handle)
+    return all_weight_dicts[key]
 
 
 
