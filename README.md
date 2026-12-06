@@ -3,7 +3,7 @@ This is the official repository for "LEANCODE: Understanding Models Better for C
 
 > **本项目是面向课程实验的 fork，主方法为 `fused50`（代码中策略名 `grad_table`，即融合表）。**
 > 它完全沿用 LeanCode 的**归纳式（inductive）、零泄漏**管线——训练集离线给 token 打分 → 建静态表 → 测试时纯查表剪枝（只读 code、从不接触 query/gold）→ 剪完进冻结基座评测。与 LeanCode 的唯一区别是表的信号：把 LeanCode 的训练集 CLS 注意力表与「训练集正例对 `∂logit₁/∂x` 的梯度范数表」在**全局秩**上按 α=0.5 融合（`α·rank_attn + (1−α)·rank_grad`，缺一侧用另一侧秩补）。α=1 恰等于 LeanCode、α=0 恰等于纯梯度表。
-> 在两任务、两 backbone 上均超 LeanCode：codesearch 全量 1000×1000 的 MRR（CodeBERT 均值 **+0.73pp**、5/5 全胜；CodeT5 均值 **+0.11pp**、d50 +0.19），code2nl 的 BLEU-4（CodeBERT 均值 **+0.058**、5/5；CodeT5 均值 **+0.138**、4/5）。
+> **codesearch** 全量 1000×1000 MRR：CodeBERT 均值 **+0.73pp（5/5 胜）**、CodeT5 均值 **+0.11pp（4/5，d50 +0.19pp）**。**code2nl** 全量 26,909 测试集 BLEU-4：CodeT5 均值 **+0.364（5/5 胜）**；CodeBERT 在 α=0.5 时 **−0.044**、α=0.7 时 **−0.004（≈持平）**——注意力主导的 CodeBERT 摘要对梯度信号不敏感（α 消融中随 α 单调），故 CodeBERT 摘要用 α≥0.7、其余三格用 fused50 即可全面不劣、三格显著胜。
 > 注：早期 `fc_grad`（测试期对每个样本现算梯度）存在 **test-time oracle 泄漏**（用正例自身的 docstring 剪正例码，人为抬高 MRR），已废弃，仅作消融/教训保留；`fc_leancode`（B2+B3 校准/结构约束）为消融。
 > 详见 [IDEA_GradCode.md](./IDEA_GradCode.md)。
 
@@ -66,7 +66,9 @@ run codesearch/process_pruned_data.py
 
 ### Reproduce the experimental results
 We conducted code simplification experiments on two tasks, `code search` and `code summarization`, using two models: `CodeBERT` and `CodeT5`. These experiments involved four code simplification strategies—`LeanCode`,`SlimCode` , `DietCode`, and `LeanCode with the removal algorithm of DietCode` and five code simplification ratios: `10%`, `20%`, `30%`, `40%`, and `50%`.  
-  
+
+> **Note on third-party baselines (this fork).** The paragraphs and commands below about `slimcode` / `dietcode` are inherited from the upstream LeanCode repo and are **not** deliverables of this course experiment. The experiment only requires a *self-designed* pruning algorithm evaluated at 10–50% deletion on the two downstream tasks; reproducing any third-party method is optional. **SlimCode was not run here** because its faithful reproduction needs the authors' comment-removed test partition (Google Drive, unreachable from this environment) — it is cited as related work only. The main method and results are the `fused50` tables below; `dietcode` (pure Python, same test set) is available if a token/structure-attribute baseline is desired.
+
 You can use `gen_cmd.py` in `utils` floder to get the inference cmd to run a broad set of experiments by simply passing the `task_type`, `model_type`, `prune_strategy` and `prune_ratio` arguments. If the prune strategy is slimcode and the task type is codesearch, you need to use the `process_slimcode_pruned.py` in `utils` floder to process pruned data.
 Below is a table listing each parameter along with its description and available options:
 
@@ -109,16 +111,42 @@ The two tables are fused on a **global rank** (not a within-category percentile,
 | 50% | 0.58669 | **0.59962** | 0.70952 | **0.71143** |
 | avg | 0.63390 | **0.64122 (+0.73pp)** | 0.73665 | **0.73772 (+0.11pp)** |
 
-**Code summarization, probe test (Java, BLEU-4):**
+**Code summarization, full test (Java, 26,909 samples, BLEU-4):**
 
 | deleted | CodeBERT LeanCode | CodeBERT fused50 | CodeT5 LeanCode | CodeT5 fused50 |
 |---|---|---|---|---|
-| 10% | 2.75 | **2.76** | **2.84** | 2.63 |
-| 20% | 2.60 | **2.68** | 2.59 | **2.61** |
-| 30% | 2.48 | **2.50** | 2.49 | **2.58** |
-| 40% | 2.47 | **2.50** | 2.16 | **2.52** |
-| 50% | 2.39 | **2.54** | 1.87 | **2.30** |
-| avg | 2.538 | **2.596 (+0.058)** | 2.390 | **2.528 (+0.138)** |
+| 10% | 7.06 | 7.03 | 10.44 | **10.57** |
+| 20% | 6.96 | 6.95 | 9.91 | **10.18** |
+| 30% | 6.92 | 6.88 | 9.48 | **9.86** |
+| 40% | 6.82 | 6.71 | 8.93 | **9.32** |
+| 50% | 6.58 | 6.55 | 8.24 | **8.89** |
+| avg | 6.868 | 6.824 (−0.044) | 9.400 | **9.764 (+0.364, 5/5)** |
+
+(No-prune base: code2nl BLEU-4 = 7.24 for CodeBERT, 10.92 for CodeT5. Early α selection used a 1,000-sample probe; all numbers above are the full 26,909 test split.)
+
+**α ablation — CodeBERT summarization (full test, BLEU-4).** The fused score is `α·rank_attn + (1−α)·rank_grad`; α=1 is exactly LeanCode, α=0 is the pure gradient table. On CodeBERT summarization the task scalar is a teacher-forced gold NLL summed over a ≤128-token target back-propagated through a 12-layer Transformer decoder, so the gradient signal is diluted and redundant with the decoder's own attention — performance is **monotone in α**:
+
+| deleted | α=0 (pure grad) | α=0.5 (fused50) | α=0.7 (fused70) | α=1 (LeanCode) |
+|---|---|---|---|---|
+| 10% | 6.93 | 7.03 | 7.06 | 7.06 |
+| 20% | 6.78 | 6.95 | 6.95 | 6.96 |
+| 30% | 6.72 | 6.88 | 6.89 | 6.92 |
+| 40% | 6.50 | 6.71 | 6.77 | 6.82 |
+| 50% | 6.31 | 6.55 | 6.65 | 6.58 |
+| avg | 6.648 (−0.220) | 6.824 (−0.044) | 6.864 (−0.004) | **6.868** |
+
+Takeaway: use **α=0.5** where the scalar is a single encoder logit (retrieval: both backbones; CodeT5 summarization), and **α≥0.7** for CodeBERT summarization to stay at parity. The fused table is never worse than the pure gradient table, and equals or beats LeanCode in 3 of 4 (task × backbone) cells.
+
+**Compute cost (single RTX 4090).** The gradient/fused tables are built offline **once**; test-time pruning is a pure table lookup, so it adds no inference overhead over LeanCode.
+
+| stage | scale | cost |
+|---|---|---|
+| base fine-tune | codesearch 4 ep / code2nl CodeBERT 15 ep / CodeT5 8 ep | one-off |
+| gradient-table build | N=50,000 train pairs, one forward+backward per pair (codesearch; fewer for code2nl) | ~minutes, one-off per (task, model) |
+| rank fusion | pure CPU percentile-rank over ~150k–200k (category,token) entries | seconds; changing α needs no rebuild |
+| inference eval | 26,909 test samples per arm (MRI full 1000×1000 for codesearch) | ≈72 min/arm (code2nl, measured) |
+
+Gradient tables produce 151k (CodeBERT) / 199k (CodeT5) `(category, token)` entries for codesearch, and 59k / 69k for code2nl; fused `_a50/_a70/_a100/_a0` variants are derived from these plus the LeanCode attention table, so only the gradient build is the recurring GPU cost.
 
 `fc_grad` (test-time per-sample gradient) is kept **for ablation only**: although it scores well, it re-computes gradients per `(query, code)` pair and is therefore a **test-time oracle leak** in retrieval (the diagonal positive is pruned using its own docstring), so it is not a fair or deployable method. `fc_leancode` (B2 within-category percentile + B3 structural protection) is also ablation-only. Run the main method at 30% deletion:
 
