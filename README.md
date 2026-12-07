@@ -1,9 +1,11 @@
 # LEANCODE: Understanding Models Better for Code Simplification of Pre-trained Large Language Models
 This is the official repository for "LEANCODE: Understanding Models Better for Code Simplification of Pre-trained Large Language Models" (Accepted to ACL 2025 main conference)
 
-> **本项目是面向课程实验的 fork，主方法为 `fused50`（代码中策略名 `grad_table`，即融合表）。**
+> **本项目是面向课程实验的 fork，主方法为 **GradCode**（代码中策略名 `grad_table`，即融合表）。**
+>
+> **English** | [简体中文](./README.zh-CN.md)
 > 它完全沿用 LeanCode 的**归纳式（inductive）、零泄漏**管线——训练集离线给 token 打分 → 建静态表 → 测试时纯查表剪枝（只读 code、从不接触 query/gold）→ 剪完进冻结基座评测。与 LeanCode 的唯一区别是表的信号：把 LeanCode 的训练集 CLS 注意力表与「训练集正例对 `∂logit₁/∂x` 的梯度范数表」在**全局秩**上按 α=0.5 融合（`α·rank_attn + (1−α)·rank_grad`，缺一侧用另一侧秩补）。α=1 恰等于 LeanCode、α=0 恰等于纯梯度表。
-> **codesearch** 全量 1000×1000 MRR：CodeBERT 均值 **+0.73pp（5/5 胜）**、CodeT5 均值 **+0.11pp（4/5，d50 +0.19pp）**。**code2nl** 全量 26,909 测试集 BLEU-4：CodeT5 均值 **+0.364（5/5 胜）**；CodeBERT 在 α=0.5 时 **−0.044**、α=0.7 时 **−0.004（≈持平）**——注意力主导的 CodeBERT 摘要对梯度信号不敏感（α 消融中随 α 单调），故 CodeBERT 摘要用 α≥0.7、其余三格用 fused50 即可全面不劣、三格显著胜。
+> **codesearch** 全量 1000×1000 MRR：CodeBERT 均值 **+0.73pp（5/5 胜）**、CodeT5 均值 **+0.11pp（4/5，d50 +0.19pp）**。**code2nl** 全量 26,909 测试集 BLEU-4：CodeT5 均值 **+0.364（5/5 胜）**；CodeBERT 在 α=0.5 时 **−0.044**、α=0.7 时 **−0.004（≈持平）**——注意力主导的 CodeBERT 摘要对梯度信号不敏感（α 消融中随 α 单调），故 CodeBERT 摘要用 α≥0.7、其余三格用 GradCode 即可全面不劣、三格显著胜。
 > 注：早期 `fc_grad`（测试期对每个样本现算梯度）存在 **test-time oracle 泄漏**（用正例自身的 docstring 剪正例码，人为抬高 MRR），已废弃，仅作消融/教训保留；`fc_leancode`（B2+B3 校准/结构约束）为消融。
 > 详见 [IDEA_GradCode.md](./IDEA_GradCode.md)。
 
@@ -67,7 +69,7 @@ run codesearch/process_pruned_data.py
 ### Reproduce the experimental results
 We conducted code simplification experiments on two tasks, `code search` and `code summarization`, using two models: `CodeBERT` and `CodeT5`. These experiments involved four code simplification strategies—`LeanCode`,`SlimCode` , `DietCode`, and `LeanCode with the removal algorithm of DietCode` and five code simplification ratios: `10%`, `20%`, `30%`, `40%`, and `50%`.  
 
-> **Note on third-party baselines (this fork).** The paragraphs and commands below about `slimcode` / `dietcode` are inherited from the upstream LeanCode repo and are **not** deliverables of this course experiment. The experiment only requires a *self-designed* pruning algorithm evaluated at 10–50% deletion on the two downstream tasks; reproducing any third-party method is optional. **SlimCode was not run here** because its faithful reproduction needs the authors' comment-removed test partition (Google Drive, unreachable from this environment) — it is cited as related work only. The main method and results are the `fused50` tables below; `dietcode` (pure Python, same test set) is available if a token/structure-attribute baseline is desired.
+> **Note on third-party baselines (this fork).** The paragraphs and commands below about `slimcode` / `dietcode` are inherited from the upstream LeanCode repo and are **not** deliverables of this course experiment. The experiment only requires a *self-designed* pruning algorithm evaluated at 10–50% deletion on the two downstream tasks; reproducing any third-party method is optional. **SlimCode was not run here** because its faithful reproduction needs the authors' comment-removed test partition (Google Drive, unreachable from this environment) — it is cited as related work only. The main method and results are the `GradCode` tables below; `dietcode` (pure Python, same test set) is available if a token/structure-attribute baseline is desired.
 
 You can use `gen_cmd.py` in `utils` floder to get the inference cmd to run a broad set of experiments by simply passing the `task_type`, `model_type`, `prune_strategy` and `prune_ratio` arguments. If the prune strategy is slimcode and the task type is codesearch, you need to use the `process_slimcode_pruned.py` in `utils` floder to process pruned data.
 Below is a table listing each parameter along with its description and available options:
@@ -76,7 +78,7 @@ Below is a table listing each parameter along with its description and available
 |--------------------|-------------------------------------------------------|-----------------------------------------------------------------|
 | **task_type**      | Specifies the type of task to perform.                | `codesearch`, `code2nl`                                         |
 | **model_type**     | Determines the model used for the task.               | `codebert`, `codet5`                                            |
-| **prune_strategy** | Defines the pruning strategy. `grad_table` (fused50) is our **main method**; `fc_grad`/`fc_leancode` are ablation-only. | `grad_table`(main), `leancode`, `fc_grad`(ablation), `fc_leancode`(ablation), `slimcode`, `dietcode`, `leancode_d`, `None` |
+| **prune_strategy** | Defines the pruning strategy. `grad_table` (GradCode) is our **main method**; `fc_grad`/`fc_leancode` are ablation-only. | `grad_table`(main), `leancode`, `fc_grad`(ablation), `fc_leancode`(ablation), `slimcode`, `dietcode`, `leancode_d`, `None` |
 | **prune_ratio**    | Specifies the percentage of the model to prune.       | `10`, `20`, `30`, `40`, `50`                                    |
 
 #### Usage Examples
@@ -91,18 +93,18 @@ python utils/gen_cmd.py --task_type codesearch --model_type codebert --prune_str
 ```
 ### Generate the weight_dic of LeanCode
 If you want to generate the weight dictionaries by yourself , add --gen_weight when you train the base model and the gen_weight_dic.py in the `utils` folder will help you generate the weight_dic
-### Our method: fused attention × gradient table (`fused50`)
+### Our method: GradCode (fused attention × gradient table)
 
-The final method keeps LeanCode's **inductive, leak-free** pipeline unchanged (train-set offline scoring → static table → test-time pure lookup over `code` only → frozen-base eval) and changes only *what signal the table stores*. `fused50` builds two train-set tables per task:
+The final method keeps LeanCode's **inductive, leak-free** pipeline unchanged (train-set offline scoring → static table → test-time pure lookup over `code` only → frozen-base eval) and changes only *what signal the table stores*. `GradCode` builds two train-set tables per task:
 
 1. **Salience** — LeanCode's static `(category, token) → mean CLS attention` table (already provided by LeanCode).
 2. **Sensitivity** — a positive-only gradient table: for each training pair with `label=1`, take `∂logit₁/∂x` w.r.t. the candidate-code token embeddings and store the mean gradient norm per `(category, token)`.
 
-The two tables are fused on a **global rank** (not a within-category percentile, which breaks the cross-category ordering the global min-heap needs): `score = α·rank_attn + (1−α)·rank_grad`, with tokens present in only one table imputed from the other's rank. At `α=1` this reproduces LeanCode; at `α=0` it reproduces the pure gradient table on the overlap. `α=0.5` (`fused50`) is the default. Pruning at test time never touches the query/gold, so there is no test-time oracle leak. In code this is `--prune_strategy grad_table` (tables built by [codesearch/build_fused_table.py](./codesearch/build_fused_table.py), gradient tables by [codesearch/build_grad_table.py](./codesearch/build_grad_table.py) for codesearch and [code2nl/build_grad_c2nl.py](./code2nl/build_grad_c2nl.py) for summarization).
+The two tables are fused on a **global rank** (not a within-category percentile, which breaks the cross-category ordering the global min-heap needs): `score = α·rank_attn + (1−α)·rank_grad`, with tokens present in only one table imputed from the other's rank. At `α=1` this reproduces LeanCode; at `α=0` it reproduces the pure gradient table on the overlap. `α=0.5` (the default, **GradCode**) is our main setting. Pruning at test time never touches the query/gold, so there is no test-time oracle leak. In code this is `--prune_strategy grad_table` (tables built by [codesearch/build_fused_table.py](./codesearch/build_fused_table.py), gradient tables by [codesearch/build_grad_table.py](./codesearch/build_grad_table.py) for codesearch and [code2nl/build_grad_c2nl.py](./code2nl/build_grad_c2nl.py) for summarization).
 
 **Code search, full 1000×1000 test (Java, MRR):**
 
-| deleted | CodeBERT LeanCode | CodeBERT fused50 | CodeT5 LeanCode | CodeT5 fused50 |
+| deleted | CodeBERT LeanCode | CodeBERT GradCode | CodeT5 LeanCode | CodeT5 GradCode |
 |---|---|---|---|---|
 | 10% | 0.68409 | **0.68486** | 0.75299 | **0.75342** |
 | 20% | 0.66722 | **0.67035** | **0.75030** | 0.74603 |
@@ -113,7 +115,7 @@ The two tables are fused on a **global rank** (not a within-category percentile,
 
 **Code summarization, full test (Java, 26,909 samples, BLEU-4):**
 
-| deleted | CodeBERT LeanCode | CodeBERT fused50 | CodeT5 LeanCode | CodeT5 fused50 |
+| deleted | CodeBERT LeanCode | CodeBERT GradCode | CodeT5 LeanCode | CodeT5 GradCode |
 |---|---|---|---|---|
 | 10% | 7.06 | 7.03 | 10.44 | **10.57** |
 | 20% | 6.96 | 6.95 | 9.91 | **10.18** |
@@ -124,20 +126,20 @@ The two tables are fused on a **global rank** (not a within-category percentile,
 
 (No-prune base: code2nl BLEU-4 = 7.24 for CodeBERT, 10.92 for CodeT5. Early α selection used a 1,000-sample probe; all numbers above are the full 26,909 test split.)
 
-**Complementarity ablation — the fusion's payoff is robustness, not "winning every cell" (full test).** To show fused50 is a genuine ensemble rather than "picking the better table", we compare it against its two components built from the *same* inductive train-set pipeline — attention-only (= LeanCode) and gradient-only (α=0) — on the identical full test set.
+**Complementarity ablation — the fusion's payoff is robustness, not "winning every cell" (full test).** To show GradCode is a genuine ensemble rather than "picking the better table", we compare it against its two components built from the *same* inductive train-set pipeline — attention-only (= LeanCode) and gradient-only (α=0) — on the identical full test set.
 
-| task / backbone | attention only (= LeanCode) | gradient only (α=0) | fused50 (α=0.5) |
+| task / backbone | attention only (= LeanCode) | gradient only (α=0) | GradCode (α=0.5) |
 |---|---|---|---|
 | codesearch CodeBERT | 0.63390 | 0.63950 | **0.64122** |
 | codesearch CodeT5 | 0.73665 | 0.73327 | **0.73772** |
 | code2nl CodeT5 | 9.400 | 9.766 | **9.764 (+0.364)** |
 | code2nl CodeBERT | **6.868** | 6.648 | 6.824 (α=0.7 **6.864**) |
 
-The point of the table is **robustness, not "beating every component in every cell"**. Read by column: **no single signal wins everywhere**. On retrieval (both backbones) both signals are needed — fused50 is strictly the best, higher than either component (attention = strong cross-class prior, gradient = instance sensitivity). On CodeT5 summarization the win is **gradient-driven** (gradient-only 9.766 ≈ fused50 9.764 ≫ LeanCode 9.400). On CodeBERT summarization it is **attention-driven** (attention 6.868 ≈ fused70 6.864 ≫ gradient-only 6.648). So attention-only (= LeanCode) collapses on CodeT5 summarization and gradient-only collapses on CodeBERT summarization — a single fixed table cannot be robust. The fused table is the only *uniform* choice that is **best or tied-best in all four cells** (strictly best in both retrieval cells and CodeT5 summarization, tied with attention in CodeBERT summarization at α=0.7). That is why we fuse rather than pick one signal: **at the recommended per-task α (0.5 for retrieval and CodeT5 summarization, ≥0.7 for CodeBERT summarization) fused stays within 0.004 of LeanCode in the worst cell and is strictly above it in 3 of 4 cells.**
+The point of the table is **robustness, not "beating every component in every cell"**. Read by column: **no single signal wins everywhere**. On retrieval (both backbones) both signals are needed — GradCode is strictly the best, higher than either component (attention = strong cross-class prior, gradient = instance sensitivity). On CodeT5 summarization the win is **gradient-driven** (gradient-only 9.766 ≈ GradCode 9.764 ≫ LeanCode 9.400). On CodeBERT summarization it is **attention-driven** (attention 6.868 ≈ GradCode at α=0.7 6.864 ≫ gradient-only 6.648). So attention-only (= LeanCode) collapses on CodeT5 summarization and gradient-only collapses on CodeBERT summarization — a single fixed table cannot be robust. The fused table is the only *uniform* choice that is **best or tied-best in all four cells** (strictly best in both retrieval cells and CodeT5 summarization, tied with attention in CodeBERT summarization at α=0.7). That is why we fuse rather than pick one signal: **at the recommended per-task α (0.5 for retrieval and CodeT5 summarization, ≥0.7 for CodeBERT summarization) fused stays within 0.004 of LeanCode in the worst cell and is strictly above it in 3 of 4 cells.**
 
 **α ablation — a mechanism diagnostic (CodeBERT summarization), not the headline.** The fused score is `α·rank_attn + (1−α)·rank_grad`; α=1 is exactly LeanCode, α=0 is the pure gradient table. On CodeBERT summarization the task scalar is a teacher-forced gold NLL summed over a ≤128-token target back-propagated through a 12-layer Transformer decoder, so the gradient signal is diluted and redundant with the decoder's own attention — performance is **monotone in α**:
 
-| deleted | α=0 (pure grad) | α=0.5 (fused50) | α=0.7 (fused70) | α=1 (LeanCode) |
+| deleted | α=0 (pure grad) | α=0.5 (GradCode) | α=0.7 | α=1 (LeanCode) |
 |---|---|---|---|---|
 | 10% | 6.93 | 7.03 | 7.06 | 7.06 |
 | 20% | 6.78 | 6.95 | 6.95 | 6.96 |
