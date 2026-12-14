@@ -614,9 +614,16 @@ def load_grad_table(model_type, path=None, percentile=False, variant=''):
     'cmargin' -> same-code pos/neg contrastive margin, signed g*emb attribution.
     """
     if variant.startswith('fused'):
-        # fused<alpha%>: static salience(attention) x sensitivity(gradsc) rank fusion.
-        # e.g. variant='fused60' -> ./leancode_weights/codesearch_<base>_fused_a60.pkl
-        suffix = '_fused_a%s' % variant[len('fused'):]
+        # Tag after 'fused' is the table suffix written by build_fused_table.py.
+        # Linear fusion passes a numeric alpha (fused50 -> _fused_a50); named
+        # fusions keep their own tag (fusedpromote50 -> _fused_promote50,
+        # fusedmax -> _fused_max).
+        rest = variant[len('fused'):]
+        if rest.startswith('promote') or rest in ('product', 'max', 'min',
+                                                   'noisyor', 'harmonic', 'gated'):
+            suffix = '_fused_' + rest
+        else:
+            suffix = '_fused_a' + rest
     elif variant == 'attnalignabs':
         suffix = '_attnalignabspct' if percentile else '_attnalignabs'
     elif variant == 'attnalign':

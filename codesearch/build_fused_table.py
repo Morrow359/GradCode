@@ -29,7 +29,44 @@ def _global_pct(table):
     return {(c, t): (i / denom) for i, (c, t, _v) in enumerate(items)}
 
 
-def build(attn, grad, alpha):
+def _fuse(a, g, alpha, fusion, lam=1.0):
+    """Combine two global-percentile importances in [0,1].
+
+    linear   : alpha*a + (1-alpha)*g           (GradCode default)
+    product  : a*g                             (consensus of low ranks)
+    max      : max(a,g)                        (union / consensus-protect:
+                                                 never scores below attention)
+    min      : min(a,g)                        (intersection / aggressive)
+    noisyor  : a + g - a*g                     (probabilistic union)
+    harmonic : 2ag/(a+g)                       (soft consensus)
+    gated    : (1-|a-g|)*mean + |a-g|*max      (agree->mean, disagree->protect)
+    promote  : a + lam*g*(1-a)                 (attention-anchored promotion:
+                                                 gradient only fills the slack
+                                                 left by attention; >= a for all
+                                                 lam in [0,1]; lam=0 -> LeanCode,
+                                                 lam=1 -> noisy-OR)
+    """
+    if fusion == 'linear':
+        return alpha * a + (1.0 - alpha) * g
+    if fusion == 'product':
+        return a * g
+    if fusion == 'max':
+        return max(a, g)
+    if fusion == 'min':
+        return min(a, g)
+    if fusion == 'noisyor':
+        return a + g - a * g
+    if fusion == 'harmonic':
+        return 0.0 if (a + g) == 0 else 2.0 * a * g / (a + g)
+    if fusion == 'gated':
+        w = abs(a - g)
+        return (1.0 - w) * ((a + g) / 2.0) + w * max(a, g)
+    if fusion == 'promote':
+        return a + lam * g * (1.0 - a)
+    raise ValueError('unknown fusion: %s' % fusion)
+
+
+def build(attn, grad, alpha, fusion='linear', lam=1.0):
     cats = sorted(set(attn) | set(grad))
     for c in cats:
         attn.setdefault(c, {})
@@ -43,7 +80,7 @@ def build(attn, grad, alpha):
             a = ra.get((c, t))
             g = rg.get((c, t))
             if a is not None and g is not None:
-                d[t] = alpha * a + (1.0 - alpha) * g
+                d[t] = _fuse(a, g, alpha, fusion, lam)
             elif a is not None:
                 d[t] = a
             else:
@@ -74,7 +111,10 @@ def _paths(task, base, weights_dir):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--model_type', choices=['codet5', 'roberta'], required=True)
-    ap.add_argument('--alpha', type=float, required=True, help='weight on attention rank in [0,1]')
+    ap.add_argument('--alpha', type=float, default=0.5, help='weight on attention rank in [0,1] (linear fusion only)')
+    ap.add_argument('--fusion', choices=['linear', 'product', 'max', 'min', 'noisyor', 'harmonic', 'gated', 'promote'],
+                    default='linear', help='how to combine the two global-percentile importances')
+    ap.add_argument('--lam', type=float, default=1.0, help='promotion strength in [0,1] (promote fusion only)')
     ap.add_argument('--task', choices=['codesearch', 'code2nl'], default='codesearch')
     ap.add_argument('--weights_dir', default='./leancode_weights')
     args = ap.parse_args()
@@ -86,14 +126,19 @@ def main():
     with open(grad_path, 'rb') as h:
         grad = pickle.load(h)[key]
 
-    fused = build(attn, grad, args.alpha)
-    apct = int(round(args.alpha * 100))
-    out_path = os.path.join(args.weights_dir, '%s_fused_a%d.pkl' % (out_prefix, apct))
+    fused = build(attn, grad, args.alpha, args.fusion, args.lam)
+    if args.fusion == 'linear':
+        tag = 'a%d' % int(round(args.alpha * 100))
+    elif args.fusion == 'promote':
+        tag = 'promote%d' % int(round(args.lam * 100))
+    else:
+        tag = args.fusion
+    out_path = os.path.join(args.weights_dir, '%s_fused_%s.pkl' % (out_prefix, tag))
     with open(out_path, 'wb') as h:
         pickle.dump({key: fused}, h, protocol=pickle.HIGHEST_PROTOCOL)
     n_entries = sum(len(v) for v in fused.values())
-    print('task=%s alpha=%.2f wrote %s  cats=%d entries=%d' % (
-        args.task, args.alpha, out_path, len(fused), n_entries))
+    print('task=%s fusion=%s alpha=%.2f lam=%.2f wrote %s  cats=%d entries=%d' % (
+        args.task, args.fusion, args.alpha, args.lam, out_path, len(fused), n_entries))
 
 
 if __name__ == '__main__':

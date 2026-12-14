@@ -83,8 +83,17 @@ def load_fused_c2nl(model_type='codebert', alpha=None):
     import os
     base = 'codet5' if model_type == 'codet5' else 'codebert'
     key = 'code2nl_codet5' if base == 'codet5' else 'code2nl_codetbert'
-    a = alpha if alpha is not None else int(os.environ.get('C2NL_ALPHA', '50'))
-    path = './leancode_weights/code2nl_%s_fused_a%d.pkl' % (base, a)
+    fusion = os.environ.get('C2NL_FUSION', '').strip()
+    if fusion:
+        if fusion.startswith('promote') or fusion in ('product', 'max', 'min',
+                                                       'noisyor', 'harmonic', 'gated'):
+            tag = fusion
+        else:
+            tag = 'a' + fusion
+        path = './leancode_weights/code2nl_%s_fused_%s.pkl' % (base, tag)
+    else:
+        a = alpha if alpha is not None else int(os.environ.get('C2NL_ALPHA', '50'))
+        path = './leancode_weights/code2nl_%s_fused_a%d.pkl' % (base, a)
     with open(path, 'rb') as handle:
         all_weight_dicts = pickle.load(handle)
     return all_weight_dicts[key]

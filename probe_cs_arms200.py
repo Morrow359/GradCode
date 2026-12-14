@@ -71,6 +71,20 @@ def tag_of(strat, d, steps, rnd, pool, pmode='best'):
             return 'gataa_d%d' % d
         if pmode == 'attnalignabspct':
             return 'gataap_d%d' % d
+        if pmode in ('prod', 'product'):
+            return 'gradpr_d%d' % d
+        if pmode == 'max':
+            return 'gradmx_d%d' % d
+        if pmode == 'min':
+            return 'gradmn_d%d' % d
+        if pmode == 'noisyor':
+            return 'gradno_d%d' % d
+        if pmode == 'harmonic':
+            return 'gradhm_d%d' % d
+        if pmode == 'gated':
+            return 'gradgt_d%d' % d
+        if pmode.startswith('promote'):
+            return 'gradap%s_d%d' % (pmode[len('promote'):], d)
         return 'gradtab_d%d' % d
     if strat == 'fc_grad' and pool:
         if pmode == 'softattn':
@@ -138,6 +152,20 @@ for tok in spec.split(','):
     if strat == 'grad_table' and pmode == 'attnalignabspct':
         env['GRAD_TABLE_VARIANT'] = 'attnalignabs'
         env['GRAD_TABLE_PERCENTILE'] = '1'
+    if strat == 'grad_table' and pmode in ('prod', 'product'):
+        env['GRAD_TABLE_VARIANT'] = 'fusedproduct'
+    if strat == 'grad_table' and pmode == 'max':
+        env['GRAD_TABLE_VARIANT'] = 'fusedmax'
+    if strat == 'grad_table' and pmode == 'min':
+        env['GRAD_TABLE_VARIANT'] = 'fusedmin'
+    if strat == 'grad_table' and pmode == 'noisyor':
+        env['GRAD_TABLE_VARIANT'] = 'fusednoisyor'
+    if strat == 'grad_table' and pmode == 'harmonic':
+        env['GRAD_TABLE_VARIANT'] = 'fusedharmonic'
+    if strat == 'grad_table' and pmode == 'gated':
+        env['GRAD_TABLE_VARIANT'] = 'fusedgated'
+    if strat == 'grad_table' and pmode.startswith('promote'):
+        env['GRAD_TABLE_VARIANT'] = 'fused' + pmode
     if strat == 'fc_grad':
         env['FC_GRAD_STEPS'] = str(steps)
         env['FC_GRAD_RANDOM'] = '1' if rnd else '0'

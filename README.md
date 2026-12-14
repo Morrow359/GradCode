@@ -167,6 +167,29 @@ Gradient tables produce 151k (CodeBERT) / 199k (CodeT5) `(category, token)` entr
 python utils/gen_cmd.py --task_type codesearch --model_type codebert --prune_strategy grad_table --prune_ratio 30
 ```
 
+### Future work: attention-anchored promotion (selective correction)
+
+**Design goal — a correction, not a vote.** The linear fusion `α·r_a + (1−α)·r_g` is symmetric and additive: whenever the gradient rank is lower than the attention rank it scores the token *below* its attention rank, so a noisy gradient (e.g. CodeBERT summarization) can demote tokens that attention considered important. We want the gradient to act as a **one-sided correction**: it may **promote** a token that attention underrated, but must **never pull a token below its attention score**.
+
+**Design — let the gradient fill the headroom attention leaves.** Anchor on the attention rank and let the gradient only fill the slack above it:
+
+`s = r_a + λ · r_g · (1 − r_a),  λ ∈ [0, 1]`
+
+Reading the terms:
+
+- `r_a` — the attention anchor; every token keeps at least this score.
+- `(1 − r_a)` — the **headroom** above the anchor: tokens attention already rates highly have little room to be raised, low-rated tokens have more.
+- `λ · r_g` — how much a high-gradient token is allowed to fill that headroom; λ is the global correction strength.
+- So a token is raised only when the gradient is high **and** attention left room for it. A strong gradient cannot be ignored, yet no token is ever dragged below `r_a`.
+
+**Properties (verified on 100k random samples).** `s ≥ r_a` for all λ (never demotes below attention); strictly monotone increasing in λ; `λ=0` reproduces LeanCode exactly; `λ=1` reduces to noisy-OR `r_a + r_g − r_a r_g`. Plain noisy-OR is exactly the λ=1 endpoint (it always unions and can over-promote); a finite λ keeps the correction conservative, and λ is a single interpretable knob between "pure attention" and "pure union".
+
+**Choosing λ (not a fixed coefficient).** A Monte-Carlo regret analysis over noisy rank estimates with a fixed deletion quota shows that fusion helps substantially only when the gradient is reliable, and that the regret-optimal λ **shifts with gradient reliability**. It also shows that "score ≥ a" (union-safety) alone does **not** guarantee a downstream gain, because the fixed quota reallocates deletions. We therefore sweep λ ∈ {0.25, 0.5, 0.75} and **fit λ on a validation split per (task, backbone)** (optionally per statement-category), i.e. a reliability-adaptive λ.
+
+**Integration (drop-in, still leak-free).** It is an option in the existing builder, `codesearch/build_fused_table.py --fusion promote --lam λ`, writing `*_fused_promote<λ>.pkl`; the loaders resolve that name and the test-time `delete_token` path is unchanged. Both input tables are built from the training set only, so the method stays inductive and leak-free. We implement and analyze it, but do **not** yet report empirical numbers (server reclaimed; see below).
+
+**Planned experiments** (deferred: the original compute server was reclaimed, so the trained checkpoints and the derived attention/gradient tables must be regenerated): build `promote` tables for λ ∈ {0.25, 0.5, 0.75} on both tasks/backbones, screen on the probe-200 (retrieval) and 1k (summarization) subsets, run the full five-ratio eval on the winning λ, then fit λ on a validation split. The code path is ready (`codesearch/build_fused_table.py --fusion promote --lam λ`; table/loader naming is aligned). Estimated cost: a full faithful reproduction is ≈1.5–2.5 days on 4×A800 (including four checkpoint re-trains); a reduced-scale self-consistent check is ≈9–12 hours.
+
 ### Other works
 - the `analyse_attention` folder can help you analyse self_attention , self attention of cls token and encoder-decoder attention with the example of BubbleSort.  
 - the `alalyse_weight.py` in `utils` folder can help you get Statistics of cls attention scores and encoder-decoder attention scores based on the training dataset .
